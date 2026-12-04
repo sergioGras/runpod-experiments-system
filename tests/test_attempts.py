@@ -172,10 +172,17 @@ class AttemptTests(unittest.TestCase):
     def test_supervisor_recovers_from_a_transient_windows_heartbeat_replace_error(self):
         self._check_supervisor_replace_errors(1, None)
 
-    def test_supervisor_requests_cleanup_after_windows_replace_retries_exhaust(self):
-        self._check_supervisor_replace_errors(4, "supervisor_state_write_failed")
+    def test_supervisor_recovers_from_a_delayed_windows_heartbeat_replace_error(self):
+        self._check_supervisor_replace_errors(4, None)
 
-    def _check_supervisor_replace_errors(self, failures, expected_reason):
+    def test_supervisor_requests_cleanup_after_windows_replace_retries_exhaust(self):
+        self._check_supervisor_replace_errors(8, "supervisor_state_write_failed")
+
+    def test_supervisor_does_not_retry_unclassified_permission_errors(self):
+        self._check_supervisor_replace_errors(
+            1, "supervisor_state_write_failed", winerror=None)
+
+    def _check_supervisor_replace_errors(self, failures, expected_reason, *, winerror=5):
         class FakeClient:
             def pods(self): return []
 
@@ -197,7 +204,8 @@ class AttemptTests(unittest.TestCase):
             replace_calls += 1
             if replace_calls <= failures:
                 error = PermissionError("synthetic Windows lock")
-                error.winerror = 5
+                if winerror is not None:
+                    error.winerror = winerror
                 raise error
             real_replace(source, destination)
 
@@ -210,10 +218,25 @@ class AttemptTests(unittest.TestCase):
             stopped = expected_reason is not None
             self.assertEqual(monitor.calls, [False, stopped])
             self.assertEqual(replace_calls, failures + (1 if stopped else 2))
-            self.assertEqual(sleeps, [0.025, 0.050, 0.100, 1] if stopped else [0.025, 1])
+            retry_delays = [0.025, 0.050, 0.100, 0.200, 0.400, 0.800, 1.600]
+            if not stopped:
+                self.assertEqual(sleeps, retry_delays[:failures] + [1])
+            elif winerror is None:
+                self.assertEqual(sleeps, [1])
+            else:
+                self.assertEqual(sleeps, retry_delays + [1])
             self.assertEqual(state.get("stop_reason"), expected_reason)
             self.assertEqual((Path(directory) / "stop.request").exists(), stopped)
-            self.assertEqual(json.loads((Path(directory) / "supervisor.json").read_bytes()), state)
+            persisted = json.loads((Path(directory) / "supervisor.json").read_bytes())
+            self.assertEqual(persisted, state)
+            failure = state.get("state_write_failure")
+            if stopped:
+                self.assertEqual(failure["stage"], "atomic_replace")
+                self.assertEqual(failure["error_type"], "PermissionError")
+                self.assertEqual(failure.get("winerror"), winerror)
+                self.assertEqual(failure["replacement_attempts"], failures if winerror else 1)
+            else:
+                self.assertIsNone(failure)
 
     def test_supervisor_deadline_survives_wall_clock_moving_back(self):
         with tempfile.TemporaryDirectory() as directory:
