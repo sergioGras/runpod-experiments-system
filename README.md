@@ -162,6 +162,14 @@ same parent scope. The engine does not claim that one Pod provides isolation
 between logical worker roles, and this API is not yet stable or deployed by
 Partition.
 
+`RetryPolicy.max_attempts` remains the limit on provider create claims. A plan may
+also declare a small, finite `max_precreate_retries` allowance and exact sanitized
+error codes. The store admits an extra reservation ordinal only when the previous
+attempt is durably cancelled with no create claim, no Pod and no remaining cost
+hold, and its hash-chained `resource_mismatch` failure record matches the same
+approval and retry policy. Ambiguous creates and other failures do not qualify.
+Existing plans keep the default of zero extra reservations.
+
 Each `ExecutionPlan` contains only CPU profiles or only GPU profiles. Use a
 CPU-only plan when CPU satisfies the workload; use GPU profiles only for an
 approved workload that requires an accelerator. Retries can choose another

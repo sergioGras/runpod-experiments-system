@@ -58,7 +58,9 @@ COMMIT = "d" * 40
 def plan_for(now: int, *, max_total: int = 1_000_000, max_slots: int = 1,
              approval_slots: int | None = None, max_hourly: int = 700_000,
              hourly_rate: int = 300_000, approval_id: str = "approval-one",
-             job_id: str = "research-job", gpu: bool = False) -> ExecutionPlan:
+             job_id: str = "research-job", gpu: bool = False,
+             max_precreate_retries: int = 0,
+             precreate_retryable_error_codes: tuple[str, ...] = ()) -> ExecutionPlan:
     project = ProjectPolicy("synthetic-nebula", ("nebula-",), ZERO,
                             ("TEST-HOST",), max_active_resources=max_slots)
     approval = ApprovalScope(
@@ -76,7 +78,9 @@ def plan_for(now: int, *, max_total: int = 1_000_000, max_slots: int = 1,
         job_id, project, approval, COMMIT, SOURCE, CONFIG, PACKAGE,
         (resource,), provisioning, TransferManifest((), 1024, 4096),
         RetryPolicy(3, 3600, (FailureCategory.TRANSIENT_READ,
-                               FailureCategory.VERIFIED_CAPACITY_REJECTION)))
+                               FailureCategory.VERIFIED_CAPACITY_REJECTION),
+                    max_precreate_retries=max_precreate_retries,
+                    precreate_retryable_error_codes=precreate_retryable_error_codes))
 
 
 def attempt_for(plan: ExecutionPlan, attempt_id: str, number: int, now: int) -> AttemptPlan:
@@ -129,6 +133,44 @@ class ExecutionStoreTests(unittest.TestCase):
     def claim_after_preflight(self, attempt_id):
         prepare_test_preflight(self.store, attempt_id)
         self.store.claim_create(attempt_id)
+
+    def test_only_typed_cancelled_no_create_failure_allows_one_extra_reservation(self):
+        code = "selected_region_not_available"
+        plan = plan_for(
+            self.now, max_precreate_retries=1,
+            precreate_retryable_error_codes=(code,))
+        for number in (1, 2, 3):
+            attempt, _ = self.reserve(number, plan=plan)
+            self.store.cancel_uncreated(attempt.attempt_id)
+        prior = self.store.get_attempt("attempt-3")
+        self.store.record_precreate_failure(
+            "attempt-3", code, failure_category=FailureCategory.RESOURCE_MISMATCH,
+            evidence_sha256=ONE, plan=plan)
+
+        extra, _ = self.reserve(4, plan=plan)
+        self.assertEqual(extra.attempt_number, 4)
+        self.assertTrue(self.store.verify_event_chain())
+        self.assertEqual(self.store.get_attempt("attempt-3"), prior)
+        with self.assertRaises(ContractError):
+            self.reserve(5, plan=plan)
+
+    def test_extra_reservation_rejects_missing_or_mismatched_precreate_proof(self):
+        code = "selected_region_not_available"
+        plan = plan_for(
+            self.now, max_precreate_retries=1,
+            precreate_retryable_error_codes=(code,))
+        for number in (1, 2, 3):
+            attempt, _ = self.reserve(number, plan=plan)
+            self.store.cancel_uncreated(attempt.attempt_id)
+        with self.assertRaises(ExecutionError) as missing:
+            self.reserve(4, plan=plan)
+        self.assertEqual(missing.exception.code, "precreate_retry_evidence_missing")
+        with self.assertRaises(ExecutionError) as wrong:
+            self.store.record_precreate_failure(
+                "attempt-3", "different_failure",
+                failure_category=FailureCategory.RESOURCE_MISMATCH,
+                evidence_sha256=ONE, plan=plan)
+        self.assertEqual(wrong.exception.code, "precreate_retry_not_approved_by_plan")
 
     def activate_and_terminate(self, attempt, number=1):
         self.claim_after_preflight(attempt.attempt_id)

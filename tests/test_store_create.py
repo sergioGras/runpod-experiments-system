@@ -104,7 +104,8 @@ class StoreCreateControllerTests(unittest.TestCase):
         self.key_path.write_text(self.public_key + "\n", encoding="utf-8")
         self._open_attempt(ResourceKind.CPU)
 
-    def _open_attempt(self, kind):
+    def _open_attempt(self, kind, *, retry=None, attempt_id=None,
+                      job_id="job-create", pod_name="nebula-run-001"):
         self.kind = kind
         self.state_config = StateStoreConfig(self.root / "state", "TEST-HOST")
         self.project = ProjectPolicy(
@@ -120,7 +121,7 @@ class StoreCreateControllerTests(unittest.TestCase):
             quote = QuoteObservation(
                 kind, profile.resource_id, 4, 4, 300_000, 0, True,
                 (REGION,), self.now - 1, ONE, 8)
-            attempt_id = "attempt-cpu"
+            attempt_id = attempt_id or "attempt-cpu"
         else:
             profile = ResourceProfile(
                 kind, "NVIDIA A40", 590_000, (REGION,), "sha256:" + ZERO,
@@ -128,17 +129,17 @@ class StoreCreateControllerTests(unittest.TestCase):
             quote = QuoteObservation(
                 kind, profile.resource_id, 1, 4, 590_000, 0, True,
                 (REGION,), self.now - 1, ONE, 48, "12.4")
-            attempt_id = "attempt-gpu"
+            attempt_id = attempt_id or "attempt-gpu"
         self.plan = ExecutionPlan(
-            "job-create", self.project, self.scope, "a" * 40, "3" * 64,
+            job_id, self.project, self.scope, "a" * 40, "3" * 64,
             "4" * 64, "5" * 64, (profile,),
             PodProvisioningSpec("runpod/base@sha256:" + ZERO, ("22/tcp",)),
             TransferManifest((), 4096, 4096),
-            RetryPolicy(1, 600, (FailureCategory.TRANSIENT_READ,)))
+            retry or RetryPolicy(1, 600, (FailureCategory.TRANSIENT_READ,)))
         attempt = AttemptPlan(
             attempt_id, self.plan.job_id, self.scope.approval_id, 1,
             pod_create_request_sha256(self.plan.provisioning, profile, REGION,
-                                      "nebula-run-001"),
+                                      pod_name),
             sha256_bytes(encode_document("quote_observation", quote)), quote,
             sha256_bytes(encode_document("project_policy", self.project)),
             self.plan.source_sha256, self.plan.config_sha256, self.plan.package_sha256,
@@ -146,7 +147,7 @@ class StoreCreateControllerTests(unittest.TestCase):
         self.attempt_plan = attempt
         self.store = self.state_config.open_execution_store(
             self.project.project_id, clock=lambda: self.now)
-        self.store.reserve_attempt(self.plan, attempt, "nebula-run-001")
+        self.store.reserve_attempt(self.plan, attempt, pod_name)
         self.attempt = self.store.get_attempt(attempt_id)
         self.client = FakeCreateClient(kind, self.key_fingerprint)
         self.supervisor_directory = (
@@ -203,6 +204,31 @@ class StoreCreateControllerTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "ssh_public_key_not_registered")
         self.assertEqual(self.client.create_calls, [])
         self.assertEqual(self.store.get_attempt(self.attempt["attempt_id"])["state"], "cancelled")
+
+    def test_allowlisted_quote_region_failure_is_recorded_before_safe_cancel(self):
+        code = "selected_region_not_available"
+        self.store.cancel_uncreated("attempt-cpu")
+        self._open_attempt(
+            ResourceKind.CPU,
+            retry=RetryPolicy(1, 600, (FailureCategory.TRANSIENT_READ,),
+                              max_precreate_retries=1,
+                              precreate_retryable_error_codes=(code,)),
+            attempt_id="attempt-precreate", job_id="job-precreate",
+            pod_name="nebula-precreate-001")
+        self.controller._current_quote = lambda _profile, _prior: QuoteObservation(
+            ResourceKind.CPU, "cpu-small", 4, 4, 300_000, 0, True,
+            ("EU-OTHER-1",), self.now, ONE, 8)
+
+        with self.assertRaises(ExecutionError) as caught:
+            self.create()
+
+        self.assertEqual(caught.exception.code, code)
+        self.assertEqual(self.client.create_calls, [])
+        self.assertEqual(self.store.get_attempt("attempt-precreate")["state"], "cancelled")
+        retries = [event for event in self.store.events()
+                   if event["entity_type"] == "attempt_retry"]
+        self.assertEqual(len(retries), 1)
+        self.assertEqual(retries[0]["payload"]["error_code"], code)
 
     def test_unexpected_project_pod_blocks_create_without_deleting_it(self):
         pod = {"id": "unknown-pod", "name": "nebula-manual-run", "status": "RUNNING"}

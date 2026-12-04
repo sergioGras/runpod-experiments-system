@@ -233,6 +233,21 @@ class ExecutionContractTests(unittest.TestCase):
             RetryPolicy(3, 900, (FailureCategory.AMBIGUOUS_OPERATION,))
         with self.assertRaises(ContractError):
             RetryPolicy(3, 900, (FailureCategory.TRANSIENT_READ,), 1000, 100)
+        bounded = RetryPolicy(
+            3, 900, (FailureCategory.TRANSIENT_READ,),
+            max_precreate_retries=1,
+            precreate_retryable_error_codes=("selected_region_not_available",))
+        plan = execution_plan(retry=bounded)
+        validate_attempt(plan, attempt(plan, attempt_number=4))
+        with self.assertRaises(ContractError):
+            validate_attempt(plan, attempt(plan, attempt_number=5))
+        with self.assertRaises(ContractError):
+            RetryPolicy(3, 900, (FailureCategory.TRANSIENT_READ,),
+                        max_precreate_retries=True,
+                        precreate_retryable_error_codes=("selected_region_not_available",))
+        with self.assertRaises(ContractError):
+            RetryPolicy(3, 900, (FailureCategory.TRANSIENT_READ,),
+                        max_precreate_retries=1)
 
     def test_attempt_plan_binds_request_quote_policy_source_and_package(self):
         item = attempt()
