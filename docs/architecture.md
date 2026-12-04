@@ -159,13 +159,21 @@ execution, then an explicitly tested two-resource profile. Independent projects
 can use different hosts. A future second controller for the same project needs
 real coordination; shared code, Git or a local file do not supply that service.
 
-Keep owner-imposed expiry separate from finite operational windows. A technical
-window or host proof may be renewed within the approval only when its contract
-allows it. Never extend an actual owner deadline or modify an active attempt's
-immutable plan. Persist UTC deadlines, boot identity and the original monotonic
-deadline. A same-boot process restart reuses that monotonic deadline; a detected
-boot change or backward wall-clock movement latches cleanup. Monotonic deadlines
-are not portable across boots. Current boot detection supports Linux's kernel
+Keep owner-imposed expiry separate from finite operational windows. An owner
+approval may have no scheduled expiry (`ApprovalScope.expires_epoch=None`); its
+scientific scope, disclosure boundary, spending ceilings and attempt allowance
+remain fixed. Every admitted attempt still has a finite runtime and cleanup
+deadline, and the approval's attempt and aggregate spending limits still apply.
+Store the absent expiry as null in the immutable approval document and as the
+year-9999 sentinel in the legacy non-null SQLite projection; lifecycle admission
+continues to use the attempt's finite deadline. When an owner does set an
+expiry, enforce it unchanged. A technical window or host proof may be renewed
+within the approval only when its contract allows it. Never extend an actual
+owner deadline or modify an active attempt's immutable plan. Persist UTC
+deadlines, boot identity and the original monotonic deadline. A same-boot
+process restart reuses that monotonic deadline; a detected boot change or
+backward wall-clock movement latches cleanup. Monotonic deadlines are not
+portable across boots. Current boot detection supports Linux's kernel
 boot UUID and a Windows boot-time estimate; other platforms fail closed until
 they have a qualified identity source. A Windows clock discontinuity can cause a
 conservative cleanup decision. The configured controller-host label remains an

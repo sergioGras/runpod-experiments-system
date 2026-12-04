@@ -32,6 +32,11 @@ from runpod_experiments.resource_policy import request_hash
 SERIAL_STORE_SCHEMA_VERSION = 4
 STORE_SCHEMA_VERSION = 6
 SQLITE_MAX_INTEGER = 9_223_372_036_854_775_807
+# Approval rows keep a NOT NULL indexed epoch for older store versions. A
+# non-expiring owner scope is encoded as null in its immutable document and as
+# the last representable UTC epoch in this projection. Attempt deadlines remain
+# finite and are always the effective lifecycle bound.
+NO_APPROVAL_EXPIRY_SQL_EPOCH = 253_402_300_799
 _POD_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _POD_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,127}\Z")
 _PROJECT_ID = re.compile(r"[a-z][a-z0-9-]{2,63}\Z")
@@ -52,6 +57,10 @@ _PROJECT_POLICY_FACTORY_FIELDS = _PROJECT_POLICY_FIELDS | {"provider_factory"}
 _PROJECT_POLICY_CURRENT_FIELDS = _PROJECT_POLICY_FACTORY_FIELDS | {
     "provider_factory_module_roots",
 }
+
+
+def _approval_expiry_sql_epoch(value: int | None) -> int:
+    return NO_APPROVAL_EXPIRY_SQL_EPOCH if value is None else value
 
 
 def _project_policy_from_payload(value: Any) -> ProjectPolicy:
@@ -682,7 +691,8 @@ class ExecutionStore:
             raise ExecutionError(FailureCategory.CONFIGURATION, "create_request_digest_mismatch")
         now = self._now()
         if (attempt.created_epoch > now or now >= attempt.deadline_epoch or
-                now >= plan.approval.expires_epoch):
+                (plan.approval.expires_epoch is not None and
+                 now >= plan.approval.expires_epoch)):
             raise ExecutionError(FailureCategory.CONFIGURATION, "attempt_time_invalid")
         scope = plan.approval
         if not isinstance(scope, ApprovalScope):
@@ -706,7 +716,8 @@ class ExecutionStore:
         self._ensure_sqlite_int(attempt.attempt_number, "attempt_number")
         self._ensure_sqlite_int(attempt.created_epoch, "attempt_created_epoch")
         self._ensure_sqlite_int(attempt.deadline_epoch, "attempt_deadline_epoch")
-        self._ensure_sqlite_int(scope.expires_epoch, "approval_expiry")
+        persisted_approval_expiry = self._ensure_sqlite_int(
+            _approval_expiry_sql_epoch(scope.expires_epoch), "approval_expiry")
         rate = self._ensure_sqlite_int(attempt.selected_resource.hourly_micro_usd, "hourly_rate")
         seconds = attempt.runtime_seconds + attempt.cleanup_reserve_seconds
         exposure = self._ensure_sqlite_int((rate * seconds + 3599) // 3600, "exposure")
@@ -735,11 +746,13 @@ class ExecutionStore:
                 VALUES (?,?,?,?,?,?,?,?,?)""",
                 (plan.project.project_id, scope.approval_id, scope_hash, policy_hash,
                  scope_document, max_total, max_hourly, scope.max_active_resources,
-                 scope.expires_epoch))
-            stored_scope = db.execute("""SELECT scope_sha256,policy_sha256 FROM execution_approvals
+                 persisted_approval_expiry))
+            stored_scope = db.execute("""SELECT scope_sha256,policy_sha256,expires_epoch FROM execution_approvals
                 WHERE project_id=? AND approval_id=?""",
                 (plan.project.project_id, scope.approval_id)).fetchone()
-            if stored_scope is None or stored_scope["scope_sha256"] != scope_hash or stored_scope["policy_sha256"] != policy_hash:
+            if (stored_scope is None or stored_scope["scope_sha256"] != scope_hash or
+                    stored_scope["policy_sha256"] != policy_hash or
+                    stored_scope["expires_epoch"] != persisted_approval_expiry):
                 raise ExecutionError(FailureCategory.AUTHORIZATION, "approval_scope_changed")
 
             group_row = None

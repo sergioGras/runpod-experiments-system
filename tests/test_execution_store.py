@@ -25,7 +25,8 @@ from runpod_experiments.contracts import (
 from runpod_experiments.collection_process import launch_execution_store as launch_collector
 from runpod_experiments.errors import ExecutionError
 from runpod_experiments.execution_store import (
-    ExecutionStore, SERIAL_STORE_SCHEMA_VERSION, STORE_SCHEMA_VERSION,
+    ExecutionStore, NO_APPROVAL_EXPIRY_SQL_EPOCH,
+    SERIAL_STORE_SCHEMA_VERSION, STORE_SCHEMA_VERSION,
     _execution_plan_matches_document, _project_policy_digest,
     _project_policy_from_payload,
 )
@@ -500,6 +501,23 @@ def build_client(*, store, attempt_id, purpose):
         self.assertEqual(reopened.get_attempt(attempt.attempt_id)["state"], "terminated")
         self.assertEqual(reopened.get_attempt(attempt.attempt_id)["terminated_epoch"], self.now)
         self.assertTrue(self.store.verify_event_chain())
+
+    def test_nonexpiring_approval_persists_and_can_authorize_later_bounded_attempt(self):
+        scope = replace(self.plan.approval, expires_epoch=None)
+        plan = replace(self.plan, approval=scope)
+        first = attempt_for(plan, "attempt-1", 1, self.now)
+        self.store.reserve_attempt(plan, first, pod_name(1))
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute(
+                "SELECT expires_epoch FROM execution_approvals WHERE approval_id=?",
+                (scope.approval_id,)).fetchone()
+        self.assertEqual(row[0], NO_APPROVAL_EXPIRY_SQL_EPOCH)
+        self.activate_and_terminate(first, 1)
+
+        self.now += 10 * 365 * 24 * 60 * 60
+        second = attempt_for(plan, "attempt-2", 2, self.now)
+        self.store.reserve_attempt(plan, second, pod_name(2))
+        self.assertEqual(self.store.get_attempt(second.attempt_id)["state"], "reserved")
 
     def test_create_request_reconstructs_from_immutable_documents_after_reopen(self):
         attempt, _ = self.reserve()

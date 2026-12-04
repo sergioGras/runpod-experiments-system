@@ -184,7 +184,9 @@ class ApprovalScope:
     max_hourly_micro_usd: int
     max_runtime_seconds: int
     max_attempts: int
-    expires_epoch: int
+    # None means the owner imposed no scheduled expiry. Every attempt still
+    # has its own finite deadline and remains bounded by max_runtime_seconds.
+    expires_epoch: int | None
     max_active_resources: int = 1
     schema_version: int = SCHEMA_VERSION
     # Names only: the corresponding secret values are supplied at runtime and
@@ -199,8 +201,10 @@ class ApprovalScope:
                       "disclosure_sha256"):
             _sha(getattr(self, field), field)
         for field in ("max_total_micro_usd", "max_hourly_micro_usd", "max_runtime_seconds",
-                      "max_attempts", "expires_epoch"):
+                      "max_attempts"):
             _positive_int(getattr(self, field), field)
+        if self.expires_epoch is not None:
+            _positive_int(self.expires_epoch, "expires_epoch")
         if type(self.max_active_resources) is not int or self.max_active_resources not in (1, 2):
             raise ContractError("max_active_resources must be 1 or 2")
         _unique_text_tuple(self.secret_environment_names,
@@ -622,8 +626,9 @@ def validate_attempt(plan: ExecutionPlan, attempt: AttemptPlan) -> None:
         raise ContractError("attempt runtime exceeds the approved runtime ceiling")
     if attempt.runtime_seconds + attempt.cleanup_reserve_seconds > approval.max_runtime_seconds:
         raise ContractError("attempt runtime and cleanup reserve exceed the approved time ceiling")
-    if (attempt.created_epoch >= approval.expires_epoch or
-            attempt.deadline_epoch > approval.expires_epoch):
+    if (approval.expires_epoch is not None and
+            (attempt.created_epoch >= approval.expires_epoch or
+             attempt.deadline_epoch > approval.expires_epoch)):
         raise ContractError("attempt exceeds the approval expiration")
     if (attempt.policy_sha256 != policy_hash or attempt.source_sha256 != plan.source_sha256 or
             attempt.config_sha256 != plan.config_sha256 or
