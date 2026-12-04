@@ -10,7 +10,9 @@ from runpod_experiments.contracts import (
     sha256_bytes,
 )
 from runpod_experiments.errors import ExecutionError
-from runpod_experiments.gpu_probe import GPUProbeTransportError, probe_gpu_runtime
+from runpod_experiments.gpu_probe import (
+    GPUProbeTransportError, pin_first_gpu_host_key, probe_gpu_runtime,
+)
 from runpod_experiments.gpu_runtime import (
     GPUAttestation, GPU_PROBE_SPEC_SHA256,
     GPU_RUNTIME_ATTESTATION_GRACE_SECONDS, GPURuntimeEvidenceError,
@@ -105,7 +107,8 @@ class StoreCleanupMonitor:
 
     def __init__(self, provider, store, attempt_id, project_id, *, clock=time.time,
                  gpu_ssh_key_file=None, gpu_known_hosts=None,
-                 gpu_probe=probe_gpu_runtime, supervisor_directory=None):
+                 gpu_probe=probe_gpu_runtime, supervisor_directory=None,
+                 gpu_host_key_tofu=False, gpu_host_key_pinner=pin_first_gpu_host_key):
         if project_id != store.project_id:
             raise ExecutionError(FailureCategory.AUTHORIZATION, "attempt_outside_project")
         if (gpu_ssh_key_file is None) != (gpu_known_hosts is None):
@@ -113,6 +116,10 @@ class StoreCleanupMonitor:
                                  "gpu_probe_configuration_incomplete")
         if not callable(gpu_probe):
             raise TypeError("gpu_probe must be callable")
+        if (type(gpu_host_key_tofu) is not bool
+                or (gpu_host_key_tofu and gpu_ssh_key_file is None)
+                or not callable(gpu_host_key_pinner)):
+            raise ValueError("Invalid GPU host-key bootstrap policy")
         self.client, self.store = provider, store
         self.attempt_id, self.project_id = attempt_id, project_id
         self.attempt_sha256 = store.get_attempt(attempt_id)["attempt_sha256"]
@@ -125,6 +132,8 @@ class StoreCleanupMonitor:
         self.gpu_ssh_key_file = gpu_ssh_key_file
         self.gpu_known_hosts = gpu_known_hosts
         self.gpu_probe = gpu_probe
+        self.gpu_host_key_tofu = gpu_host_key_tofu
+        self.gpu_host_key_pinner = gpu_host_key_pinner
         self.supervisor_directory = (Path(supervisor_directory)
                                      if supervisor_directory is not None else None)
         self._required_absences = 3
@@ -251,9 +260,36 @@ class StoreCleanupMonitor:
                 resource_profile=self.resource_profile,
                 selected_region=self.selected_region,
                 expected_ports=provisioning.ports)
+            pinned_digest = None
+            if self.gpu_host_key_tofu:
+                remaining = grace_deadline - int(self._clock())
+                if remaining <= 0:
+                    self._record_gpu_failure("gpu_attestation_deadline",
+                                             "gpu_runtime_attestation_deadline")
+                    return "failed"
+                pins = [event for event in events if event.stage == "gpu_host_key_pinned"]
+                if pins:
+                    if (len(pins) != 1 or pins[0].status is not StageStatus.SUCCEEDED
+                            or len(pins[0].evidence_sha256) != 1):
+                        raise GPUProbeTransportError("gpu_host_key_policy_invalid")
+                    pinned_digest = pins[0].evidence_sha256[0]
+                    host_path = Path(self.gpu_known_hosts)
+                    if (host_path.is_symlink() or not host_path.is_file()
+                            or not 1 <= host_path.stat().st_size <= 4096
+                            or sha256_bytes(host_path.read_bytes()) != pinned_digest):
+                        raise GPUProbeTransportError("gpu_host_key_changed")
+                else:
+                    pinned_digest = self.gpu_host_key_pinner(
+                        endpoint, Path(self.gpu_known_hosts),
+                        timeout_seconds=min(8, remaining))
+                    self.store.append_stage_event(
+                        self.attempt_id, "gpu_host_key_pinned", StageStatus.SUCCEEDED,
+                        evidence_sha256=(pinned_digest,))
             observation, host_key_digest = self.gpu_probe(
                 endpoint, self.gpu_ssh_key_file, self.gpu_known_hosts,
                 observed_epoch=now_epoch)
+            if pinned_digest is not None and host_key_digest != pinned_digest:
+                raise GPUProbeTransportError("gpu_host_key_changed")
             validate_gpu_observation(observation, self.resource_profile)
             expected = {
                 "project_id": attempt["project_id"], "job_id": attempt["job_id"],
@@ -288,6 +324,15 @@ class StoreCleanupMonitor:
             return "verified"
         except GPUProbeTransportError as error:
             code = error.args[0] if error.args and isinstance(error.args[0], str) else "probe_failed"
+            if code == "gpu_host_key_not_ready" and int(self._clock()) < grace_deadline:
+                self.gpu_runtime_status = "waiting"
+                self.gpu_runtime_error_code = code
+                return "pending"
+            if code in {"gpu_host_key_policy_invalid", "gpu_host_key_scanner_missing",
+                        "gpu_host_key_scan_failed", "gpu_host_key_scan_invalid",
+                        "gpu_host_key_changed", "gpu_host_key_not_ready"}:
+                self._record_gpu_failure(code, "gpu_runtime_host_key_failed")
+                return "failed"
             if code in {"gpu_probe_ssh_key_invalid", "gpu_probe_known_hosts_invalid",
                         "gpu_probe_known_hosts_changed", "gpu_probe_known_hosts_unavailable",
                         "gpu_probe_direct_route_required", "gpu_probe_output_exceeded",
@@ -519,6 +564,7 @@ class StoreCleanupMonitor:
 
 
 def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_limit=3,
+                   work_deadline_epoch=None,
                    clock=time.time, monotonic=time.monotonic, sleep=time.sleep,
                    max_polls=None, boot_identity_provider=current_boot_identity):
     """Persist heartbeats and keep attempting cleanup after a stop or errors.
@@ -532,6 +578,9 @@ def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_lim
             isinstance(interval, bool) or not isinstance(interval, (int, float)) or
             not math.isfinite(interval) or interval <= 0 or type(error_limit) is not int or error_limit <= 0):
         raise ValueError("Invalid supervisor deadline or poll settings")
+    if work_deadline_epoch is not None and (
+            type(work_deadline_epoch) is not int or not 0 < work_deadline_epoch <= deadline_epoch):
+        raise ValueError("Invalid supervisor work deadline")
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     stop_path, state_path = directory / "stop.request", directory / "supervisor.json"
@@ -613,6 +662,8 @@ def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_lim
             monotonic_deadline = monotonic_now
     state["boot_identity"] = boot_identity
     state["monotonic_deadline"] = monotonic_deadline
+    monotonic_work_deadline = (None if work_deadline_epoch is None else
+                               monotonic_deadline - (deadline_epoch - work_deadline_epoch))
 
     while max_polls is None or polls < max_polls:
         now = clock()
@@ -628,6 +679,10 @@ def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_lim
         elif now >= deadline_epoch or monotonic_now >= monotonic_deadline:
             state["stopping"] = True
             state.setdefault("stop_reason", "supervisor_deadline")
+        elif work_deadline_epoch is not None and (
+                now >= work_deadline_epoch or monotonic_now >= monotonic_work_deadline):
+            state["stopping"] = True
+            state.setdefault("stop_reason", "reserved_cleanup_window")
         if stop_path.exists():
             state["stopping"] = True
         try:

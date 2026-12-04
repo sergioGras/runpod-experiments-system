@@ -58,6 +58,22 @@ These documents define the target design. Current package capabilities are descr
 
 ## Current foundation
 
+The store-backed serial GPU path supports opt-in first-use SSH host-key
+pinning via `AttemptWorkload.gpu_host_key_tofu`. After the guarded create
+binds the exact Pod, the separate supervisor verifies its static profile,
+region, rate and direct SSH route. It scans the endpoint's Ed25519 host key
+without sending credentials, binds the digest to the attempt, and runs its
+fixed GPU query with strict host-key checking. The workload and transfer
+gates still require verified GPU evidence. Existing callers can supply a
+pre-pinned key in the default mode. First-use pinning depends on the
+provider-reported endpoint and does not verify the first key out of band.
+
+Callers can also set `AttemptWorkload.reserve_cleanup_window` to have the
+supervisor start cleanup when the recorded attempt runtime expires, even if a
+transfer or worker is still running. The cleanup path and full exposure
+reservation remain active. These are additive options. Partition is the
+first intended adopter; Hybrid and MIAP keep their existing settings and pins.
+
 `runpod_experiments.budget.BudgetLedger` persists a cap, idempotent charges and estimated attempt exposures in SQLite using integer microdollars. The create path reserves exposure before provisioning and retains it after an ambiguous response until charges are reconciled. Delayed or unknown costs beyond that estimate must also be accounted for. This is accounting, not a provider billing limit.
 
 `runpod_experiments.runpod.RunPodClient` reads paginated Pod inventory, exact Pod details, CPU/GPU catalog records and exact-Pod billing via REST v2. `pod_billing` sends the Pod ID and a bounded billing interval; `ProviderAdapter.observe_pod_billing` validates the response query metadata and explicit record period, then maps `totalAmount`, `podId`, `startTime` and `endTime` into immutable `BillingObservation` records. It rounds amounts upward to microdollars and hashes the complete response without retaining raw rows. Missing or changing billing rows do not prove zero final cost and must not release a local exposure reservation. Billing and quote shapes have synthetic tests only; account-specific behavior has not been qualified. Normalized CPU/GPU quotes include conservative host-RAM or VRAM-per-card evidence, and GPU catalog lookup can request a CUDA floor; regional availability remains an explicit quote field. `ownership.delete_attempt` requests deletion only after the stored project, exact Pod ID and live Pod name match. Credentials and raw inventory must remain private.

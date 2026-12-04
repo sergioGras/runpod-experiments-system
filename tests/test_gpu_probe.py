@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import io
 from pathlib import Path
@@ -5,9 +6,10 @@ import shlex
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from runpod_experiments.gpu_probe import (
-    GPUProbeTransportError, _run_bounded, probe_gpu_runtime,
+    GPUProbeTransportError, _run_bounded, pin_first_gpu_host_key, probe_gpu_runtime,
 )
 from runpod_experiments.provider import SSHRouteEndpoint
 
@@ -30,6 +32,23 @@ class GPUProbeTests(unittest.TestCase):
         self.known_hosts = self.root / "known_hosts"
         self.known_hosts.write_bytes(b"[gpu.example]:22 ssh-ed25519 AAAA\n")
         self.endpoint = SSHRouteEndpoint("gpu.example", 22, "root", "direct")
+
+    def test_first_key_scan_checks_host_and_never_overwrites_a_pin(self):
+        self.known_hosts.write_bytes(b"")
+        kind = b"ssh-ed25519"
+        blob = len(kind).to_bytes(4, "big") + kind + (32).to_bytes(4, "big") + bytes(range(32))
+        line = b"gpu.example ssh-ed25519 " + base64.b64encode(blob) + b"\n"
+        with patch("runpod_experiments.gpu_probe.shutil.which", return_value="ssh-keyscan"):
+            with self.assertRaisesRegex(GPUProbeTransportError, "gpu_host_key_scan_invalid"):
+                pin_first_gpu_host_key(self.endpoint, self.known_hosts, timeout_seconds=2,
+                                       runner=lambda *_a, **_kw: line.replace(b"gpu", b"wrong"))
+            self.assertEqual(self.known_hosts.read_bytes(), b"")
+            digest = pin_first_gpu_host_key(self.endpoint, self.known_hosts, timeout_seconds=2,
+                                            runner=lambda *_a, **_kw: line)
+            self.assertEqual(digest, hashlib.sha256(line).hexdigest())
+            with self.assertRaisesRegex(GPUProbeTransportError, "gpu_host_key_policy_invalid"):
+                pin_first_gpu_host_key(self.endpoint, self.known_hosts, timeout_seconds=2,
+                                       runner=lambda *_a, **_kw: self.fail("must not scan again"))
 
     def test_probe_uses_fixed_read_only_command_and_strict_direct_host_key(self):
         captured = {}

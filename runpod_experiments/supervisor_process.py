@@ -59,10 +59,15 @@ def launch(ledger_path, attempt_id, project_id, directory, deadline_epoch, polic
 
 def launch_execution_store(state_config, attempt_id, project_id, directory, *,
                            gpu_ssh_key_file=None, gpu_known_hosts=None,
+                           gpu_host_key_tofu=False, reserve_cleanup_window=False,
                            popen=subprocess.Popen):
     """Launch a supervisor for an existing, hash-verified execution-store attempt."""
     if (gpu_ssh_key_file is None) != (gpu_known_hosts is None):
         raise ValueError("GPU probe key and known-hosts paths must be supplied together")
+    if type(gpu_host_key_tofu) is not bool or (gpu_host_key_tofu and gpu_ssh_key_file is None):
+        raise ValueError("GPU host-key bootstrap requires GPU probe paths")
+    if type(reserve_cleanup_window) is not bool:
+        raise ValueError("Invalid cleanup window policy")
     if not isinstance(state_config, StateStoreConfig):
         raise TypeError("state_config must be a StateStoreConfig")
     path = state_config.database_path(project_id)
@@ -94,6 +99,10 @@ def launch_execution_store(state_config, attempt_id, project_id, directory, *,
     if gpu_ssh_key_file is not None:
         arguments.extend(["--gpu-ssh-key-file", os.path.abspath(os.fspath(gpu_ssh_key_file)),
                           "--gpu-known-hosts", os.path.abspath(os.fspath(gpu_known_hosts))])
+    if gpu_host_key_tofu:
+        arguments.append("--gpu-host-key-tofu")
+    if reserve_cleanup_window:
+        arguments.append("--reserve-cleanup-window")
     return _launch(_bootstrap_argv(
         arguments, policy.provider_factory_module_roots), directory, popen=popen)
 
@@ -110,12 +119,19 @@ def main():
     parser.add_argument("--controller-host")
     parser.add_argument("--gpu-ssh-key-file")
     parser.add_argument("--gpu-known-hosts")
+    parser.add_argument("--gpu-host-key-tofu", action="store_true")
+    parser.add_argument("--reserve-cleanup-window", action="store_true")
     args = parser.parse_args()
     if (args.gpu_ssh_key_file is None) != (args.gpu_known_hosts is None):
         parser.error("GPU probe requires both --gpu-ssh-key-file and --gpu-known-hosts")
+    if args.gpu_host_key_tofu and args.gpu_ssh_key_file is None:
+        parser.error("GPU host-key bootstrap requires GPU probe paths")
     if (args.ledger is None) == (args.store_root is None):
         parser.error("select exactly one of --ledger or --store-root")
+    work_deadline_epoch = None
     if args.ledger is not None:
+        if args.reserve_cleanup_window:
+            parser.error("Reserved cleanup window requires --store-root mode")
         if args.gpu_ssh_key_file is not None:
             parser.error("GPU probe credentials are only valid in --store-root mode")
         if args.policy is None or args.controller_host is not None:
@@ -139,6 +155,10 @@ def main():
         store.project_policy_for_attempt(args.attempt)
         profile, _region = store.selected_resource_for_attempt(args.attempt)
         attempt = store.get_attempt(args.attempt)
+        if args.reserve_cleanup_window:
+            work_deadline_epoch = min(
+                attempt["deadline_epoch"],
+                attempt["created_epoch"] + store.attempt_runtime_seconds(args.attempt))
         if attempt["deadline_epoch"] != args.deadline:
             raise ValueError("Supervisor deadline does not match stored attempt")
         if args.gpu_ssh_key_file is not None and profile.kind is not ResourceKind.GPU:
@@ -152,6 +172,7 @@ def main():
             client, store, args.attempt, args.project,
             gpu_ssh_key_file=args.gpu_ssh_key_file,
             gpu_known_hosts=args.gpu_known_hosts,
+            gpu_host_key_tofu=args.gpu_host_key_tofu,
             supervisor_directory=args.directory)
     if current_boot_identity() is None:
         raise RuntimeError("host_boot_identity_unavailable")
@@ -173,7 +194,8 @@ def main():
             client = (RunPodClient.from_config() if args.store_root is None else
                       provider_client_for_attempt(store, args.attempt, "supervisor"))
             monitor = monitor_factory(client)
-            run_supervisor(monitor, args.directory, args.deadline)
+            run_supervisor(monitor, args.directory, args.deadline,
+                           work_deadline_epoch=work_deadline_epoch)
     finally:
         if os.name == "nt":
             ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)

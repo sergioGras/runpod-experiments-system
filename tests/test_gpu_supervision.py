@@ -23,7 +23,7 @@ from runpod_experiments.store_transport import (
 )
 from runpod_experiments.serial_engine import SerialExecutionEngine
 from runpod_experiments.serial_engine import AttemptWorkload
-from runpod_experiments.supervision import StoreCleanupMonitor
+from runpod_experiments.supervision import StoreCleanupMonitor, run_supervisor
 from runpod_experiments.supervisor_process import launch_execution_store
 
 from tests.test_execution_store import ZERO, ONE, plan_for
@@ -112,12 +112,55 @@ class GPUSupervisionTests(unittest.TestCase):
             "ssh": {"direct": {"host": "gpu.example", "port": 22, "username": "root"}},
         })
 
-    def make_monitor(self, probe):
+    def make_monitor(self, probe, **options):
         return StoreCleanupMonitor(
             self.provider, self.store, self.attempt.attempt_id,
             self.plan.project.project_id, clock=lambda: self.now,
             gpu_ssh_key_file=self.key_file, gpu_known_hosts=self.known_hosts,
-            gpu_probe=probe, supervisor_directory=self.supervisor_dir)
+            gpu_probe=probe, supervisor_directory=self.supervisor_dir, **options)
+
+    def test_tofu_waits_for_exact_endpoint_and_survives_probe_retry_without_repining(self):
+        self.known_hosts.write_bytes(b"")
+        calls = []
+
+        def pin(endpoint, path, *, timeout_seconds):
+            self.assertEqual(endpoint.host, "gpu.example")
+            self.assertLessEqual(timeout_seconds, 8)
+            calls.append("pin")
+            path.write_bytes(b"gpu.example ssh-ed25519 fixture\n")
+            return sha256_bytes(path.read_bytes())
+
+        def probe(*args, **kwargs):
+            calls.append("probe")
+            raise GPUProbeTransportError("gpu_probe_timeout")
+
+        monitor = self.make_monitor(probe, gpu_host_key_tofu=True, gpu_host_key_pinner=pin)
+        details = self.provider.detail.pop("ssh")
+        monitor.observe()
+        self.assertEqual(monitor.gpu_runtime_error_code, "provider_not_ready")
+        self.assertEqual(calls, [])
+        self.provider.detail["ssh"] = details
+        monitor.observe()
+        self.assertEqual(calls, ["pin", "probe"])
+        monitor.observe()
+        self.assertEqual(calls, ["pin", "probe", "probe"])
+        self.known_hosts.write_bytes(b"")
+        self.assertEqual(monitor.observe(), "delete_requested")
+        self.assertEqual(monitor.gpu_runtime_error_code, "gpu_host_key_changed")
+        self.assertEqual(self.provider.delete_calls, ["pod-gpu-1"])
+        self.assertEqual(calls, ["pin", "probe", "probe"])
+
+    def test_tofu_does_not_scan_a_mismatched_gpu(self):
+        self.known_hosts.write_bytes(b"")
+        self.provider.detail["dataCenterId"] = "EU-WRONG-1"
+        def unexpected(*_args, **_kwargs):
+            self.fail("A wrong resource cannot reach host-key pinning or the probe")
+
+        monitor = self.make_monitor(unexpected, gpu_host_key_tofu=True,
+                                    gpu_host_key_pinner=unexpected)
+        self.assertEqual(monitor.observe(), "delete_requested")
+        self.assertEqual(self.provider.delete_calls, ["pod-gpu-1"])
+        self.assertEqual(self.known_hosts.read_bytes(), b"")
 
     def valid_probe(self, *args, **kwargs):
         observation = parse_nvidia_smi(
@@ -183,14 +226,28 @@ class GPUSupervisionTests(unittest.TestCase):
             self.state_config, self.attempt.attempt_id,
             self.plan.project.project_id, self.supervisor_dir,
             gpu_ssh_key_file=self.key_file, gpu_known_hosts=self.known_hosts,
+            gpu_host_key_tofu=True, reserve_cleanup_window=True,
             popen=popen)
         command = " ".join(captured["argv"])
         self.assertIn("--gpu-ssh-key-file", command)
         self.assertIn(os.fspath(self.key_file), command)
         self.assertIn("--gpu-known-hosts", command)
+        self.assertIn("--gpu-host-key-tofu", command)
+        self.assertIn("--reserve-cleanup-window", command)
         self.assertIn(os.fspath(self.known_hosts), command)
         self.assertNotIn("synthetic-key-fixture", command)
         self.assertNotIn("ssh-ed25519 AAAA", command)
+
+    def test_reserved_cleanup_window_stops_before_outer_deadline(self):
+        monitor = self.make_monitor(self.valid_probe)
+        work_deadline = self.now - 1
+        state = run_supervisor(monitor, self.supervisor_dir, self.now + 900,
+                               work_deadline_epoch=work_deadline, max_polls=1,
+                               clock=lambda: self.now, monotonic=lambda: 100,
+                               sleep=lambda _delay: None)
+        self.assertTrue(state["stopping"])
+        self.assertEqual(self.provider.delete_calls, ["pod-gpu-1"])
+        self.assertEqual(state["stop_reason"], "reserved_cleanup_window")
 
     def test_changed_known_hosts_policy_blocks_ssh_and_stops_attempt(self):
         self.assertEqual(self.make_monitor(self.valid_probe).observe(), "active")
@@ -240,21 +297,28 @@ class GPUSupervisionTests(unittest.TestCase):
         key_file = case_root / "id_ed25519"
         key_file.write_bytes(b"synthetic-key-fixture")
         known_hosts = case_root / "known_hosts"
-        known_hosts.write_bytes(self.known_hosts.read_bytes())
+        known_hosts.write_bytes(b"")
         artifact_directory = case_root / "artifacts"
         upload_started = []
         controller_errors = []
         supervisor_launches = []
         owner = self
 
+        def pin(endpoint, path, *, timeout_seconds):
+            self.assertEqual(path.read_bytes(), b"")
+            self.assertEqual(endpoint.host, "gpu.example")
+            path.write_bytes(self.known_hosts.read_bytes())
+            return sha256_bytes(path.read_bytes())
+
         def supervisor_launcher(_config, attempt_id, project_id, directory, *,
-                                gpu_ssh_key_file, gpu_known_hosts):
+                                gpu_ssh_key_file, gpu_known_hosts, gpu_host_key_tofu=False):
             supervisor_launches.append((gpu_ssh_key_file, gpu_known_hosts))
             launch_number = len(supervisor_launches)
             monitor = StoreCleanupMonitor(
                 provider, store, attempt_id, project_id, clock=lambda: self.now,
                 gpu_ssh_key_file=gpu_ssh_key_file, gpu_known_hosts=gpu_known_hosts,
-                gpu_probe=self.valid_probe, supervisor_directory=directory)
+                gpu_probe=self.valid_probe, supervisor_directory=directory,
+                gpu_host_key_tofu=gpu_host_key_tofu, gpu_host_key_pinner=pin)
 
             class Supervisor:
                 pid = 321
@@ -330,7 +394,7 @@ class GPUSupervisionTests(unittest.TestCase):
             clock=lambda: self.now, sleep=lambda duration: time.sleep(min(duration, 0.002)))
         workload = AttemptWorkload(
             source_root, key_file, known_hosts, "/work", "worker.py", (), 30,
-            ("result.json",), artifact_directory)
+            ("result.json",), artifact_directory, gpu_host_key_tofu=True)
         result = engine.run_attempt(
             plan, attempt.attempt_id, workload,
             local_public_key_path=key_file, cleanup_timeout_seconds=5)
@@ -340,6 +404,9 @@ class GPUSupervisionTests(unittest.TestCase):
         self.assertEqual(len(supervisor_launches), 2)
         self.assertEqual(supervisor_launches[1], (key_file, known_hosts))
         self.assertEqual(result.pod_id, "pod-gpu-engine")
+        stages = [event.stage for event in result.stage_events
+                  if event.status is StageStatus.SUCCEEDED]
+        self.assertLess(stages.index("gpu_host_key_pinned"), stages.index("upload"))
         self.assertEqual(store.get_attempt(attempt.attempt_id)["state"], "terminated")
         self.assertEqual(result.outcome.operational_status.value, "succeeded")
         self.assertEqual(result.outcome.cleanup_status.value, "confirmed",

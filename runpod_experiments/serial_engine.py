@@ -57,8 +57,14 @@ class AttemptWorkload:
     setup_arguments: tuple[str, ...] = ()
     setup_timeout_seconds: int = 900
     secret_environment_names: tuple[str, ...] = ()
+    gpu_host_key_tofu: bool = False
+    reserve_cleanup_window: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.gpu_host_key_tofu) is not bool:
+            raise ValueError("gpu_host_key_tofu must be a boolean")
+        if type(self.reserve_cleanup_window) is not bool:
+            raise ValueError("reserve_cleanup_window must be a boolean")
         for field in ("source_root", "key_file", "known_hosts", "artifact_directory"):
             value = getattr(self, field)
             if not isinstance(value, (str, Path)):
@@ -513,6 +519,9 @@ class SerialExecutionEngine:
         project = self.store.project_id
         resource_profile, _ = self.store.selected_resource_for_attempt(attempt_id)
         gpu_attempt = resource_profile.kind is ResourceKind.GPU
+        if workload.gpu_host_key_tofu and (not gpu_attempt or workload.ssh_route != "direct"):
+            self._cancel_uncreated(attempt_id)
+            raise ExecutionError(FailureCategory.CONFIGURATION, "gpu_host_key_policy_invalid")
         supervisor_process = None
         collector_process = None
         setup_process = None
@@ -547,14 +556,16 @@ class SerialExecutionEngine:
 
         try:
             start("supervisor")
+            options = {}
             if gpu_attempt:
-                supervisor_process = self.supervisor_launcher(
-                    self.state_config, attempt_id, project, supervisor_directory,
-                    gpu_ssh_key_file=workload.key_file,
-                    gpu_known_hosts=workload.known_hosts)
-            else:
-                supervisor_process = self.supervisor_launcher(
-                    self.state_config, attempt_id, project, supervisor_directory)
+                options.update(gpu_ssh_key_file=workload.key_file,
+                               gpu_known_hosts=workload.known_hosts)
+            if workload.gpu_host_key_tofu:
+                options["gpu_host_key_tofu"] = True
+            if workload.reserve_cleanup_window:
+                options["reserve_cleanup_window"] = True
+            supervisor_process = self.supervisor_launcher(
+                self.state_config, attempt_id, project, supervisor_directory, **options)
             if (not callable(getattr(supervisor_process, "poll", None)) or
                     type(getattr(supervisor_process, "pid", None)) is not int or
                     supervisor_process.pid <= 0):
