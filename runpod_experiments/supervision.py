@@ -518,6 +518,19 @@ class StoreCleanupMonitor:
         return "active"
 
 
+def _replace_supervisor_state(temporary: Path, destination: Path, sleep) -> None:
+    # Windows readers may briefly hold the destination without delete sharing.
+    # Retry only atomic replacement, with less than 200 ms of total backoff.
+    for delay in (0.025, 0.050, 0.100, None):
+        try:
+            os.replace(temporary, destination)
+            return
+        except PermissionError as error:
+            if delay is None or getattr(error, "winerror", None) not in (5, 32, 33):
+                raise
+            sleep(delay)
+
+
 def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_limit=3,
                    clock=time.time, monotonic=time.monotonic, sleep=time.sleep,
                    max_polls=None, boot_identity_provider=current_boot_identity):
@@ -685,10 +698,11 @@ def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_lim
         try:
             temporary = state_path.with_suffix(".tmp")
             temporary.write_text(json.dumps(state, sort_keys=True) + "\n", encoding="utf-8")
-            os.replace(temporary, state_path)
+            _replace_supervisor_state(temporary, state_path, sleep)
         except OSError:
             # A local telemetry error must cause cleanup, not end monitoring.
             state["stopping"] = True
+            state.setdefault("stop_reason", "supervisor_state_write_failed")
         if state["terminated"] or state.get("not_created"):
             return state
         if max_polls is not None and polls >= max_polls:

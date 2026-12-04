@@ -1,9 +1,12 @@
+import json
+import os
 import sqlite3
 import tempfile
 import threading
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 from runpod_experiments.attempts import AttemptError, AttemptLedger, reconcile_candidate
 from runpod_experiments.ownership import delete_attempt
@@ -165,6 +168,52 @@ class AttemptTests(unittest.TestCase):
             self.assertTrue(state["stopping"])
             self.assertEqual(state["stop_reason"], "supervisor_error_limit")
             self.assertEqual(state["last_error_type"], "RuntimeError")
+
+    def test_supervisor_recovers_from_a_transient_windows_heartbeat_replace_error(self):
+        self._check_supervisor_replace_errors(1, None)
+
+    def test_supervisor_requests_cleanup_after_windows_replace_retries_exhaust(self):
+        self._check_supervisor_replace_errors(4, "supervisor_state_write_failed")
+
+    def _check_supervisor_replace_errors(self, failures, expected_reason):
+        class FakeClient:
+            def pods(self): return []
+
+        class FakeMonitor:
+            client = FakeClient()
+            attempt_id, project_id, policy, stopping = "a", "synthetic", None, False
+
+            def __init__(self): self.calls = []
+
+            def observe(self, stop=False):
+                self.calls.append(stop)
+                return "delete_requested" if stop else "active"
+
+        real_replace = os.replace
+        replace_calls = 0
+
+        def replace_with_contention(source, destination):
+            nonlocal replace_calls
+            replace_calls += 1
+            if replace_calls <= failures:
+                error = PermissionError("synthetic Windows lock")
+                error.winerror = 5
+                raise error
+            real_replace(source, destination)
+
+        with tempfile.TemporaryDirectory() as directory:
+            monitor = FakeMonitor()
+            sleeps = []
+            with patch("runpod_experiments.supervision.os.replace", replace_with_contention):
+                state = run_supervisor(monitor, directory, 200, interval=1,
+                    clock=lambda: 100, monotonic=lambda: 100, sleep=sleeps.append, max_polls=2)
+            stopped = expected_reason is not None
+            self.assertEqual(monitor.calls, [False, stopped])
+            self.assertEqual(replace_calls, failures + (1 if stopped else 2))
+            self.assertEqual(sleeps, [0.025, 0.050, 0.100, 1] if stopped else [0.025, 1])
+            self.assertEqual(state.get("stop_reason"), expected_reason)
+            self.assertEqual((Path(directory) / "stop.request").exists(), stopped)
+            self.assertEqual(json.loads((Path(directory) / "supervisor.json").read_bytes()), state)
 
     def test_supervisor_deadline_survives_wall_clock_moving_back(self):
         with tempfile.TemporaryDirectory() as directory:
