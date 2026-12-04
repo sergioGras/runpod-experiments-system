@@ -178,7 +178,8 @@ class StoreCleanupMonitor:
             attempt_id, "gpu_runtime_grace", StageStatus.STARTED)
         return event.occurred_epoch, events + (event,)
 
-    def _record_gpu_failure(self, code, reason):
+    def _record_gpu_failure(self, code, reason, *,
+                            failure_category=FailureCategory.RESOURCE_MISMATCH):
         self.gpu_runtime_status = "rejected"
         self.gpu_runtime_error_code = code
         self.stop_reason = reason
@@ -190,12 +191,30 @@ class StoreCleanupMonitor:
             if not latest or latest[-1].status is not StageStatus.FAILED:
                 self.store.append_stage_event(
                     self.attempt_id, "gpu_runtime_attestation", StageStatus.FAILED,
-                    failure_category=FailureCategory.RESOURCE_MISMATCH,
+                    failure_category=failure_category,
                     error_code=code)
         except Exception:
             # A failed durable record leaves the attempt fail-closed; the
             # supervisor loop will retry cleanup and report its own error.
             pass
+
+    def _record_gpu_pod_ended_before_attestation(self, attempt):
+        """Record an externally ended Pod as a retryable pre-upload transient."""
+        if (self.resource_profile.kind is not ResourceKind.GPU or
+                self.gpu_ssh_key_file is None or self.stopping or
+                attempt["state"] not in ("active", "reconciliation_required") or
+                not attempt["pod_id"] or self.supervisor_directory is None or
+                (self.supervisor_directory / "stop.request").exists()):
+            return
+        events = self.store.get_stage_events(self.attempt_id)
+        attestations = [event for event in events
+                        if event.stage == "gpu_runtime_attestation"]
+        if attestations:
+            return
+        self._record_gpu_failure(
+            "gpu_pod_ended_before_attestation",
+            "gpu_runtime_provider_ended_before_attestation",
+            failure_category=FailureCategory.TRANSIENT_READ)
 
     def _gpu_attestation_outcome(self, attempt):
         """Return pending, verified, or failed for an exact running GPU Pod."""
@@ -526,6 +545,7 @@ class StoreCleanupMonitor:
             if candidates:
                 self._reset_absence()
                 return "inventory_not_reconciled"
+            self._record_gpu_pod_ended_before_attestation(attempt)
             if attempt["state"] == "active":
                 self.store.require_reconciliation(self.attempt_id, "pod_missing")
                 attempt = self.store.get_attempt(self.attempt_id)
@@ -535,6 +555,7 @@ class StoreCleanupMonitor:
             if candidates:
                 self._reset_absence()
                 return "inventory_not_reconciled"
+            self._record_gpu_pod_ended_before_attestation(attempt)
             if attempt["state"] == "active":
                 self.store.require_reconciliation(self.attempt_id, "pod_terminated")
                 attempt = self.store.get_attempt(self.attempt_id)

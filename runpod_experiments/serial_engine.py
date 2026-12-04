@@ -349,7 +349,6 @@ class SerialExecutionEngine:
         """Wait for supervisor evidence, bounded by the immutable attempt deadline."""
         end = self.monotonic() + max(0, attempt["deadline_epoch"] - self.clock())
         while self.monotonic() < end and self.clock() < attempt["deadline_epoch"]:
-            self._check_supervisor(process, directory, attempt, policy_sha256)
             try:
                 events = self.store.get_stage_events(attempt["attempt_id"])
             except ExecutionError:
@@ -359,8 +358,25 @@ class SerialExecutionEngine:
             if attestation_events:
                 latest = attestation_events[-1]
                 if latest.status is StageStatus.FAILED:
-                    raise ExecutionError(FailureCategory.RESOURCE_MISMATCH,
-                                         "gpu_runtime_attestation_rejected")
+                    raise ExecutionError(
+                        latest.failure_category or FailureCategory.RESOURCE_MISMATCH,
+                        latest.error_code or "gpu_runtime_attestation_rejected")
+            try:
+                self._check_supervisor(process, directory, attempt, policy_sha256)
+            except ExecutionError:
+                # Preserve a typed provider failure recorded just before the
+                # independent supervisor stopped updating its heartbeat.
+                events = self.store.get_stage_events(attempt["attempt_id"])
+                attestation_events = [event for event in events
+                                      if event.stage == "gpu_runtime_attestation"]
+                if attestation_events and attestation_events[-1].status is StageStatus.FAILED:
+                    latest = attestation_events[-1]
+                    raise ExecutionError(
+                        latest.failure_category or FailureCategory.RESOURCE_MISMATCH,
+                        latest.error_code or "gpu_runtime_attestation_rejected")
+                raise
+            if attestation_events:
+                latest = attestation_events[-1]
                 if latest.status is StageStatus.SUCCEEDED:
                     load_verified_gpu_attestation(
                         self.store, attempt["attempt_id"], known_hosts,

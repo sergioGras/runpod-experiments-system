@@ -68,6 +68,15 @@ gates still require verified GPU evidence. Existing callers can supply a
 pre-pinned key in the default mode. First-use pinning depends on the
 provider-reported endpoint and does not verify the first key out of band.
 
+If the exact bound Pod is observed missing or terminated before GPU
+attestation, and no local stop request or prior attestation event exists, the
+supervisor records `gpu_pod_ended_before_attestation` as a transient read
+failure before confirming absence. The serial engine preserves that typed
+failure if the supervisor exits in the same interval. This makes provider-side
+early termination distinguishable from an unresolved create or a policy
+rejection; retry still requires the caller's exact cleanup, budget and retry
+checks.
+
 Callers can also set `AttemptWorkload.reserve_cleanup_window` to have the
 supervisor start cleanup when the recorded attempt runtime expires, even if a
 transfer or worker is still running. The cleanup path and full exposure

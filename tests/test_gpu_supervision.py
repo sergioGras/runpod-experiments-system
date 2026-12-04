@@ -8,7 +8,7 @@ import time
 import unittest
 
 from runpod_experiments.contracts import (
-    AttemptPlan, ManifestFile, PodProvisioningSpec, QuoteObservation,
+    AttemptPlan, FailureCategory, ManifestFile, PodProvisioningSpec, QuoteObservation,
     ResourceKind, ResourceProfile, StageStatus, TransferDirection,
     TransferManifest, encode_document, sha256_bytes,
 )
@@ -428,6 +428,58 @@ class GPUSupervisionTests(unittest.TestCase):
                   if event.stage == "gpu_runtime_attestation"][-1]
         self.assertEqual(failed.status, StageStatus.FAILED)
         self.assertEqual(failed.error_code, "gpu_vram_below_profile")
+
+    def test_pod_ended_before_gpu_attestation_is_recorded_as_retryable_transient(self):
+        self.provider.detail["status"] = "TERMINATED"
+        monitor = self.make_monitor(self.valid_probe)
+
+        self.assertEqual(monitor.observe(), "confirming_absence")
+        failures = [event for event in self.store.get_stage_events(self.attempt.attempt_id)
+                    if event.stage == "gpu_runtime_attestation"]
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0].status, StageStatus.FAILED)
+        self.assertEqual(failures[0].failure_category, FailureCategory.TRANSIENT_READ)
+        self.assertEqual(failures[0].error_code, "gpu_pod_ended_before_attestation")
+        self.assertEqual(monitor.gpu_runtime_status, "rejected")
+        self.assertEqual(self.provider.delete_calls, [])
+
+        self.assertEqual(monitor.observe(), "confirming_absence")
+        self.assertEqual(monitor.observe(), "terminated")
+        self.assertEqual(self.store.get_attempt(self.attempt.attempt_id)["state"], "terminated")
+        failures = [event for event in self.store.get_stage_events(self.attempt.attempt_id)
+                    if event.stage == "gpu_runtime_attestation"]
+        self.assertEqual(len(failures), 1)
+
+    def test_owner_stop_before_attestation_is_not_reclassified_as_transient(self):
+        self.provider.detail["status"] = "TERMINATED"
+        monitor = self.make_monitor(self.valid_probe)
+
+        self.assertEqual(monitor.observe(stop=True), "confirming_absence")
+        failures = [event for event in self.store.get_stage_events(self.attempt.attempt_id)
+                    if event.stage == "gpu_runtime_attestation"]
+        self.assertEqual(failures, [])
+
+    def test_wait_preserves_transient_gpu_failure_when_supervisor_exits(self):
+        engine = SerialExecutionEngine(self.provider, self.store, self.state_config)
+
+        def ended(*_args, **_kwargs):
+            self.store.append_stage_event(
+                self.attempt.attempt_id, "gpu_runtime_attestation", StageStatus.FAILED,
+                failure_category=FailureCategory.TRANSIENT_READ,
+                error_code="gpu_pod_ended_before_attestation")
+            raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
+                                 "supervisor_heartbeat_stale")
+
+        engine._check_supervisor = ended
+        with self.assertRaises(ExecutionError) as caught:
+            engine._wait_for_gpu_attestation(
+                process=None, directory=self.supervisor_dir,
+                attempt=self.store.get_attempt(self.attempt.attempt_id),
+                policy_sha256=self.store.project_policy_sha256_for_attempt(
+                    self.attempt.attempt_id),
+                known_hosts=self.known_hosts)
+        self.assertEqual(caught.exception.category, FailureCategory.TRANSIENT_READ)
+        self.assertEqual(caught.exception.code, "gpu_pod_ended_before_attestation")
 
     def test_probe_transport_waits_then_fails_at_durable_grace_deadline(self):
         def unavailable(*_args, **_kwargs):
