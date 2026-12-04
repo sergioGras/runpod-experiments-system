@@ -544,6 +544,8 @@ def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_lim
              "pid": os.getpid(), "attempt_id": monitor.attempt_id, "project_id": monitor.project_id,
              "deadline_epoch": deadline_epoch,
              "policy_sha256": policy_sha256}
+    if state["stopping"]:
+        state["stop_reason"] = "stop_file_requested"
     attempt_sha256 = getattr(monitor, "attempt_sha256", None)
     if attempt_sha256 is not None:
         state["attempt_sha256"] = attempt_sha256
@@ -630,6 +632,7 @@ def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_lim
             state.setdefault("stop_reason", "supervisor_deadline")
         if stop_path.exists():
             state["stopping"] = True
+            state.setdefault("stop_reason", "stop_file_requested")
         try:
             # An unresolved attempt still requires a working provider connection
             # before a caller can consider the supervisor ready.
@@ -656,6 +659,9 @@ def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_lim
             state["last_error_type"] = type(error).__name__
             if errors >= error_limit:
                 state["stopping"] = True
+                state.setdefault("stop_reason", "supervisor_error_limit")
+        if state["stopping"] and state.get("stop_reason") is None:
+            state["stop_reason"] = "supervisor_stopping_without_reason"
         if state["stopping"]:
             try:
                 if not stop_path.is_symlink():

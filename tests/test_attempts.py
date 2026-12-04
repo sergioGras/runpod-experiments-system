@@ -133,6 +133,39 @@ class AttemptTests(unittest.TestCase):
             self.assertTrue((Path(directory) / "stop.request").exists())
             self.assertTrue((Path(directory) / "supervisor.json").exists())
 
+    def test_supervisor_persists_stop_file_reason(self):
+        with tempfile.TemporaryDirectory() as directory:
+            class FakeClient:
+                def pods(self): return []
+            class FakeMonitor:
+                client = FakeClient()
+                attempt_id, project_id, policy, stopping = "a", "hybrid-inference", None, False
+                def observe(self, stop=False):
+                    return "terminated" if stop else "active"
+
+            (Path(directory) / "stop.request").touch()
+            state = run_supervisor(
+                FakeMonitor(), directory, 200, interval=1, clock=lambda: 100,
+                sleep=lambda _: None, max_polls=1)
+            self.assertTrue(state["stopping"])
+            self.assertEqual(state["stop_reason"], "stop_file_requested")
+
+    def test_supervisor_persists_error_limit_reason(self):
+        with tempfile.TemporaryDirectory() as directory:
+            class FakeClient:
+                def pods(self): raise RuntimeError("synthetic provider read failure")
+            class FakeMonitor:
+                client = FakeClient()
+                attempt_id, project_id, policy, stopping = "a", "hybrid-inference", None, False
+                def observe(self, stop=False): raise AssertionError("observe must not run")
+
+            state = run_supervisor(
+                FakeMonitor(), directory, 200, interval=1, error_limit=1,
+                clock=lambda: 100, sleep=lambda _: None, max_polls=1)
+            self.assertTrue(state["stopping"])
+            self.assertEqual(state["stop_reason"], "supervisor_error_limit")
+            self.assertEqual(state["last_error_type"], "RuntimeError")
+
     def test_supervisor_deadline_survives_wall_clock_moving_back(self):
         with tempfile.TemporaryDirectory() as directory:
             class FakeClient:
