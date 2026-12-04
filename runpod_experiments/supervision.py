@@ -11,7 +11,10 @@ from runpod_experiments.contracts import (
 )
 from runpod_experiments.errors import ExecutionError
 from runpod_experiments.gpu_probe import (
-    GPUProbeTransportError, pin_first_gpu_host_key, probe_gpu_runtime,
+    GPU_EVIDENCE_DIAGNOSTIC_CODES, GPU_HOST_KEY_DIAGNOSTIC_CODES,
+    GPU_RUNTIME_DIAGNOSTIC_CODES,
+    GPU_RUNTIME_DIAGNOSTIC_PHASES, GPUProbeTransportError,
+    pin_first_gpu_host_key, probe_gpu_runtime,
 )
 from runpod_experiments.gpu_runtime import (
     GPUAttestation, GPU_PROBE_SPEC_SHA256,
@@ -144,6 +147,8 @@ class StoreCleanupMonitor:
             "not_required" if self.resource_profile.kind is ResourceKind.CPU else
             "waiting" if gpu_ssh_key_file is not None else "not_configured")
         self.gpu_runtime_error_code = None
+        self.gpu_runtime_last_error_phase = None
+        self.gpu_runtime_last_error_code = None
 
     def _read_attempt_detail(self, pod_id, pod_name):
         if (self.resource_profile.kind is ResourceKind.GPU and
@@ -271,6 +276,7 @@ class StoreCleanupMonitor:
                                      "gpu_runtime_attestation_deadline")
             return "failed"
 
+        diagnostic_phase = "provider_endpoint"
         try:
             self.store.verify_attempt_lifecycle_projection(self.attempt_id)
             provisioning = self.store.provisioning_for_attempt(self.attempt_id)
@@ -298,17 +304,21 @@ class StoreCleanupMonitor:
                             or sha256_bytes(host_path.read_bytes()) != pinned_digest):
                         raise GPUProbeTransportError("gpu_host_key_changed")
                 else:
+                    diagnostic_phase = "host_key_scan"
                     pinned_digest = self.gpu_host_key_pinner(
                         endpoint, Path(self.gpu_known_hosts),
                         timeout_seconds=min(8, remaining))
                     self.store.append_stage_event(
                         self.attempt_id, "gpu_host_key_pinned", StageStatus.SUCCEEDED,
                         evidence_sha256=(pinned_digest,))
+            diagnostic_phase = "strict_ssh_probe"
             observation, host_key_digest = self.gpu_probe(
                 endpoint, self.gpu_ssh_key_file, self.gpu_known_hosts,
                 observed_epoch=now_epoch)
+            diagnostic_phase = "host_key_verification"
             if pinned_digest is not None and host_key_digest != pinned_digest:
                 raise GPUProbeTransportError("gpu_host_key_changed")
+            diagnostic_phase = "gpu_evidence_validation"
             validate_gpu_observation(observation, self.resource_profile)
             expected = {
                 "project_id": attempt["project_id"], "job_id": attempt["job_id"],
@@ -343,13 +353,16 @@ class StoreCleanupMonitor:
             return "verified"
         except GPUProbeTransportError as error:
             code = error.args[0] if error.args and isinstance(error.args[0], str) else "probe_failed"
-            if code == "gpu_host_key_not_ready" and int(self._clock()) < grace_deadline:
+            if code in GPU_RUNTIME_DIAGNOSTIC_CODES:
+                self.gpu_runtime_last_error_phase = diagnostic_phase
+                self.gpu_runtime_last_error_code = code
+            if code in {"gpu_host_key_not_ready", "gpu_host_key_scan_timeout",
+                        "gpu_host_key_scan_nonzero_exit"} and int(self._clock()) < grace_deadline:
                 self.gpu_runtime_status = "waiting"
                 self.gpu_runtime_error_code = code
                 return "pending"
-            if code in {"gpu_host_key_policy_invalid", "gpu_host_key_scanner_missing",
-                        "gpu_host_key_scan_failed", "gpu_host_key_scan_invalid",
-                        "gpu_host_key_changed", "gpu_host_key_not_ready"}:
+            if code in (GPU_HOST_KEY_DIAGNOSTIC_CODES - {
+                    "gpu_host_key_scan_timeout", "gpu_host_key_scan_nonzero_exit"}):
                 self._record_gpu_failure(code, "gpu_runtime_host_key_failed")
                 return "failed"
             if code in {"gpu_probe_ssh_key_invalid", "gpu_probe_known_hosts_invalid",
@@ -367,6 +380,10 @@ class StoreCleanupMonitor:
             self.gpu_runtime_error_code = "probe_unavailable"
             return "pending"
         except ExecutionError as error:
+            if (diagnostic_phase == "provider_endpoint" and
+                    error.code in GPU_RUNTIME_DIAGNOSTIC_CODES):
+                self.gpu_runtime_last_error_phase = diagnostic_phase
+                self.gpu_runtime_last_error_code = error.code
             if error.category in (FailureCategory.TRANSIENT_READ,
                                    FailureCategory.TRANSPORT_FAILURE):
                 if int(self._clock()) >= grace_deadline:
@@ -381,12 +398,10 @@ class StoreCleanupMonitor:
             return "failed"
         except GPURuntimeEvidenceError as error:
             code = error.args[0] if error.args and isinstance(error.args[0], str) else "evidence_invalid"
-            safe_codes = {
-                "gpu_count_mismatch", "gpu_vram_below_profile", "cuda_driver_below_profile",
-                "gpu_count_out_of_bounds", "probe_output_malformed", "probe_frame_malformed",
-                "driver_report_incomplete", "gpu_row_malformed", "gpu_memory_malformed",
-            }
-            sanitized = code if code in safe_codes else "gpu_evidence_invalid"
+            sanitized = code if code in GPU_EVIDENCE_DIAGNOSTIC_CODES else "gpu_evidence_invalid"
+            if sanitized in GPU_RUNTIME_DIAGNOSTIC_CODES:
+                self.gpu_runtime_last_error_phase = "gpu_evidence_validation"
+                self.gpu_runtime_last_error_code = sanitized
             self._record_gpu_failure(sanitized, "gpu_runtime_evidence_rejected")
             return "failed"
         except Exception:
@@ -625,6 +640,12 @@ def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_lim
             state.pop("gpu_runtime_error_code", None)
         else:
             state["gpu_runtime_error_code"] = monitor.gpu_runtime_error_code
+        last_phase = getattr(monitor, "gpu_runtime_last_error_phase", None)
+        last_error = getattr(monitor, "gpu_runtime_last_error_code", None)
+        if (isinstance(last_phase, str) and last_phase in GPU_RUNTIME_DIAGNOSTIC_PHASES and
+                isinstance(last_error, str) and last_error in GPU_RUNTIME_DIAGNOSTIC_CODES):
+            state["gpu_runtime_last_error_phase"] = last_phase
+            state["gpu_runtime_last_error_code"] = last_error
     boot_identity = boot_identity_provider()
     if not valid_boot_identity(boot_identity):
         raise RuntimeError("host_boot_identity_unavailable")
@@ -677,6 +698,16 @@ def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_lim
                     state["stopping"] = state["stopping"] or previous.get("stopping") is True
                     if previous.get("stop_reason") is not None:
                         state["stop_reason"] = previous["stop_reason"]
+                    last_phase = previous.get("gpu_runtime_last_error_phase")
+                    last_error = previous.get("gpu_runtime_last_error_code")
+                    if (isinstance(last_phase, str) and
+                            last_phase in GPU_RUNTIME_DIAGNOSTIC_PHASES and
+                            isinstance(last_error, str) and
+                            last_error in GPU_RUNTIME_DIAGNOSTIC_CODES):
+                        monitor.gpu_runtime_last_error_phase = last_phase
+                        monitor.gpu_runtime_last_error_code = last_error
+                        state["gpu_runtime_last_error_phase"] = last_phase
+                        state["gpu_runtime_last_error_code"] = last_error
         else:
             state["stopping"] = True
             state["stop_reason"] = "supervisor_state_invalid"
@@ -721,6 +752,17 @@ def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_lim
                     state.pop("gpu_runtime_error_code", None)
                 else:
                     state["gpu_runtime_error_code"] = monitor.gpu_runtime_error_code
+                last_phase = getattr(monitor, "gpu_runtime_last_error_phase", None)
+                last_error = getattr(monitor, "gpu_runtime_last_error_code", None)
+                if (isinstance(last_phase, str) and
+                        last_phase in GPU_RUNTIME_DIAGNOSTIC_PHASES and
+                        isinstance(last_error, str) and
+                        last_error in GPU_RUNTIME_DIAGNOSTIC_CODES):
+                    state["gpu_runtime_last_error_phase"] = last_phase
+                    state["gpu_runtime_last_error_code"] = last_error
+                else:
+                    state.pop("gpu_runtime_last_error_phase", None)
+                    state.pop("gpu_runtime_last_error_code", None)
             state["ready"] = True
             errors = 0
             state["outcome"] = outcome

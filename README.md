@@ -67,6 +67,11 @@ fixed GPU query with strict host-key checking. The workload and transfer
 gates still require verified GPU evidence. Existing callers can supply a
 pre-pinned key in the default mode. First-use pinning depends on the
 provider-reported endpoint and does not verify the first key out of band.
+The supervisor keeps the last sanitized startup phase and diagnostic code in
+its exact-attempt state through an overall attestation deadline and a same-boot
+supervisor restart. This distinguishes provider endpoint discovery, first-use
+host-key scanning, the strict SSH GPU probe, and GPU evidence validation. It
+never stores raw SSH output or key material as diagnostic text.
 
 If the exact bound Pod is observed missing or terminated before GPU
 attestation, and no local stop request or prior attestation event exists, the

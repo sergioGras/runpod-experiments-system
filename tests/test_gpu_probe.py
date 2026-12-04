@@ -50,6 +50,28 @@ class GPUProbeTests(unittest.TestCase):
                 pin_first_gpu_host_key(self.endpoint, self.known_hosts, timeout_seconds=2,
                                        runner=lambda *_a, **_kw: self.fail("must not scan again"))
 
+    def test_first_key_scan_keeps_timeout_nonzero_exit_and_empty_result_distinct(self):
+        self.known_hosts.write_bytes(b"")
+        with patch("runpod_experiments.gpu_probe.shutil.which", return_value="ssh-keyscan"):
+            for runner_error, expected in (
+                    ("gpu_probe_timeout", "gpu_host_key_scan_timeout"),
+                    ("gpu_probe_remote_failed", "gpu_host_key_scan_nonzero_exit")):
+                def failed_runner(*_args, _code=runner_error, **_kwargs):
+                    raise GPUProbeTransportError(_code)
+
+                with self.subTest(expected=expected):
+                    with self.assertRaisesRegex(GPUProbeTransportError, expected):
+                        pin_first_gpu_host_key(
+                            self.endpoint, self.known_hosts, timeout_seconds=2,
+                            runner=failed_runner)
+                    self.assertEqual(self.known_hosts.read_bytes(), b"")
+
+            with self.assertRaisesRegex(GPUProbeTransportError, "gpu_host_key_not_ready"):
+                pin_first_gpu_host_key(
+                    self.endpoint, self.known_hosts, timeout_seconds=2,
+                    runner=lambda *_a, **_kw: b"")
+            self.assertEqual(self.known_hosts.read_bytes(), b"")
+
     def test_probe_uses_fixed_read_only_command_and_strict_direct_host_key(self):
         captured = {}
 

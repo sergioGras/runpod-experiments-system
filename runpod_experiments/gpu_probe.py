@@ -26,6 +26,38 @@ _MAX_PRIVATE_KEY_BYTES = 1_048_576
 _MAX_SSH_OUTPUT_BYTES = 32_768
 _DRIVER_MARKER = b"__RPE_DRIVER_BEGIN__"
 _GPU_MARKER = b"__RPE_GPU_BEGIN__"
+GPU_HOST_KEY_DIAGNOSTIC_CODES = frozenset({
+    "gpu_host_key_not_ready", "gpu_host_key_scan_timeout",
+    "gpu_host_key_scan_nonzero_exit", "gpu_host_key_scan_failed",
+    "gpu_host_key_scan_invalid", "gpu_host_key_scanner_missing",
+    "gpu_host_key_policy_invalid", "gpu_host_key_changed",
+})
+GPU_ENDPOINT_DIAGNOSTIC_CODES = frozenset({
+    "direct_ssh_endpoint_unavailable", "direct_ssh_endpoint_invalid",
+    "attempt_pod_not_running", "attempt_pod_stopped", "attempt_ports_unverified",
+    "attempt_resource_shape_unverified", "attempt_pod_missing",
+})
+GPU_PROBE_DIAGNOSTIC_CODES = frozenset({
+    "gpu_probe_timeout", "gpu_probe_remote_failed", "gpu_probe_ssh_unavailable",
+    "gpu_probe_stdout_unavailable", "gpu_probe_reader_stalled",
+    "gpu_probe_output_exceeded", "gpu_probe_output_invalid",
+    "gpu_probe_known_hosts_invalid", "gpu_probe_known_hosts_changed",
+    "gpu_probe_known_hosts_unavailable", "gpu_probe_direct_route_required",
+    "gpu_probe_ssh_key_invalid",
+})
+GPU_EVIDENCE_DIAGNOSTIC_CODES = frozenset({
+    "gpu_count_mismatch", "gpu_vram_below_profile", "cuda_driver_below_profile",
+    "gpu_count_out_of_bounds", "probe_output_malformed", "probe_frame_malformed",
+    "probe_frame_empty", "driver_report_incomplete", "gpu_row_malformed",
+    "gpu_memory_malformed",
+})
+GPU_RUNTIME_DIAGNOSTIC_CODES = frozenset().union(
+    GPU_HOST_KEY_DIAGNOSTIC_CODES, GPU_ENDPOINT_DIAGNOSTIC_CODES,
+    GPU_PROBE_DIAGNOSTIC_CODES, GPU_EVIDENCE_DIAGNOSTIC_CODES)
+GPU_RUNTIME_DIAGNOSTIC_PHASES = frozenset({
+    "provider_endpoint", "host_key_scan", "strict_ssh_probe",
+    "host_key_verification", "gpu_evidence_validation",
+})
 
 
 class GPUProbeTransportError(RuntimeError):
@@ -175,8 +207,10 @@ def pin_first_gpu_host_key(endpoint: SSHRouteEndpoint, known_hosts: Path, *,
              "-t", "ed25519", endpoint.host],
             timeout_seconds=timeout_seconds, max_output_bytes=4096)
     except GPUProbeTransportError as exc:
-        if str(exc) in {"gpu_probe_timeout", "gpu_probe_remote_failed"}:
-            raise GPUProbeTransportError("gpu_host_key_not_ready") from None
+        if str(exc) == "gpu_probe_timeout":
+            raise GPUProbeTransportError("gpu_host_key_scan_timeout") from None
+        if str(exc) == "gpu_probe_remote_failed":
+            raise GPUProbeTransportError("gpu_host_key_scan_nonzero_exit") from None
         raise GPUProbeTransportError("gpu_host_key_scan_failed") from None
     expected_host = (endpoint.host if endpoint.port == 22
                      else f"[{endpoint.host}]:{endpoint.port}")

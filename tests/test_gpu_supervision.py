@@ -16,6 +16,7 @@ from runpod_experiments.create_spec import pod_create_request_sha256
 from runpod_experiments.errors import ExecutionError
 from runpod_experiments.gpu_probe import GPUProbeTransportError
 from runpod_experiments.gpu_runtime import parse_nvidia_smi
+from runpod_experiments.provider import ProviderAdapter
 from runpod_experiments.runpod import ProviderError
 from runpod_experiments.state_config import StateStoreConfig
 from runpod_experiments.store_transport import (
@@ -149,6 +150,77 @@ class GPUSupervisionTests(unittest.TestCase):
         self.assertEqual(monitor.gpu_runtime_error_code, "gpu_host_key_changed")
         self.assertEqual(self.provider.delete_calls, ["pod-gpu-1"])
         self.assertEqual(calls, ["pin", "probe", "probe"])
+
+    def test_last_host_key_scan_diagnostic_survives_deadline_and_supervisor_restart(self):
+        self.known_hosts.write_bytes(b"")
+
+        def timed_out_scan(*_args, **_kwargs):
+            raise GPUProbeTransportError("gpu_host_key_scan_timeout")
+
+        deadline = self.now + 900
+        first = self.make_monitor(
+            self.valid_probe, gpu_host_key_tofu=True,
+            gpu_host_key_pinner=timed_out_scan)
+        first_state = run_supervisor(
+            first, self.supervisor_dir, deadline, max_polls=1,
+            clock=lambda: self.now, monotonic=lambda: 100,
+            sleep=lambda _delay: None)
+        self.assertEqual(first_state["gpu_runtime_last_error_code"],
+                         "gpu_host_key_scan_timeout")
+        self.assertEqual(first_state["gpu_runtime_last_error_phase"], "host_key_scan")
+
+        self.now += 300
+        restarted = self.make_monitor(
+            self.valid_probe, gpu_host_key_tofu=True,
+            gpu_host_key_pinner=timed_out_scan)
+        final_state = run_supervisor(
+            restarted, self.supervisor_dir, deadline, max_polls=1,
+            clock=lambda: self.now, monotonic=lambda: 400,
+            sleep=lambda _delay: None)
+        self.assertEqual(final_state["gpu_runtime_error_code"],
+                         "gpu_attestation_deadline")
+        self.assertEqual(final_state["gpu_runtime_last_error_code"],
+                         "gpu_host_key_scan_timeout")
+        self.assertEqual(final_state["gpu_runtime_last_error_phase"], "host_key_scan")
+        persisted = json.loads(
+            (self.supervisor_dir / "supervisor.json").read_text(encoding="utf-8"))
+        self.assertEqual(persisted["gpu_runtime_last_error_code"],
+                         "gpu_host_key_scan_timeout")
+        self.assertEqual(persisted["gpu_runtime_last_error_phase"], "host_key_scan")
+
+    def test_startup_diagnostics_follow_real_provider_adapter_phases(self):
+        self.known_hosts.write_bytes(b"")
+        pin_allowed = False
+
+        def pin(_endpoint, path, *, timeout_seconds):
+            if not pin_allowed:
+                raise GPUProbeTransportError("gpu_host_key_scan_timeout")
+            path.write_bytes(b"gpu.example ssh-ed25519 fixture\n")
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        def unavailable_probe(*_args, **_kwargs):
+            raise GPUProbeTransportError("gpu_probe_timeout")
+
+        monitor = self.make_monitor(
+            unavailable_probe, gpu_host_key_tofu=True, gpu_host_key_pinner=pin)
+        self.assertIsInstance(monitor._provider, ProviderAdapter)
+
+        endpoint = self.provider.detail.pop("ssh")
+        monitor.observe()
+        self.assertEqual(monitor.gpu_runtime_last_error_phase, "provider_endpoint")
+        self.assertEqual(monitor.gpu_runtime_last_error_code,
+                         "direct_ssh_endpoint_unavailable")
+
+        self.provider.detail["ssh"] = endpoint
+        monitor.observe()
+        self.assertEqual(monitor.gpu_runtime_last_error_phase, "host_key_scan")
+        self.assertEqual(monitor.gpu_runtime_last_error_code,
+                         "gpu_host_key_scan_timeout")
+
+        pin_allowed = True
+        monitor.observe()
+        self.assertEqual(monitor.gpu_runtime_last_error_phase, "strict_ssh_probe")
+        self.assertEqual(monitor.gpu_runtime_last_error_code, "gpu_probe_timeout")
 
     def test_tofu_does_not_scan_a_mismatched_gpu(self):
         self.known_hosts.write_bytes(b"")
