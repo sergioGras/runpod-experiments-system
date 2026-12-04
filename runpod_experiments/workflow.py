@@ -5,6 +5,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from runpod_experiments.contracts import SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS
 from runpod_experiments.remote_process import start_python
 from runpod_experiments.collection_process import launch as launch_collector
 from runpod_experiments.upload import upload_bundle
@@ -43,8 +44,12 @@ def run_owned_workload(client, ledger, attempt_id, project_id, store, *, source_
                 raise RuntimeError("Independent result collector exited during execution")
             state = json.loads((directory / "supervisor.json").read_text(encoding="utf-8"))
             heartbeat = state.get("heartbeat_epoch")
-            if (not isinstance(heartbeat, (int, float)) or isinstance(heartbeat, bool) or
-                    not 0 <= clock() - heartbeat <= 30 or state.get("stopping")):
+            heartbeat_fresh = (
+                isinstance(heartbeat, (int, float))
+                and not isinstance(heartbeat, bool)
+                and 0 <= clock() - heartbeat <= SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS
+            )
+            if not heartbeat_fresh or state.get("stopping"):
                 raise RuntimeError("Independent supervisor is stale or stopping")
             sleep(1)
         return {"exit_code": process.returncode, "upload_seconds": round(upload_seconds, 6),

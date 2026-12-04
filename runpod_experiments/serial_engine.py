@@ -15,7 +15,8 @@ from runpod_experiments.collection_process import launch_execution_store
 from runpod_experiments.contracts import (
     BillingStatus, CleanupStatus, ExecutionOutcome, ExecutionPlan,
     FailureCategory, OperationalStatus, ResourceKind, ScientificVerdict, StageEvent, StageStatus,
-    TransferDirection, encode_document, sha256_bytes, strict_json_loads,
+    SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS, TransferDirection, encode_document,
+    sha256_bytes, strict_json_loads,
 )
 from runpod_experiments.errors import ExecutionError
 from runpod_experiments.execution_store import ExecutionStore
@@ -324,19 +325,36 @@ class SerialExecutionEngine:
         state = self._read_state(directory / "supervisor.json")
         now = self.clock()
         heartbeat = state.get("heartbeat_epoch")
-        if (state.get("ready") is not True or state.get("pid") != process.pid or
-                state.get("attempt_id") != attempt["attempt_id"] or
-                state.get("project_id") != self.store.project_id or
-                state.get("attempt_sha256") != attempt["attempt_sha256"] or
-                state.get("deadline_epoch") != attempt["deadline_epoch"] or
-                state.get("policy_sha256") != policy_sha256 or
-                isinstance(heartbeat, bool) or not isinstance(heartbeat, (int, float)) or
-                not math.isfinite(heartbeat) or isinstance(now, bool) or
-                not isinstance(now, (int, float)) or not math.isfinite(now) or
-                now < heartbeat or now - heartbeat > 30 or now >= attempt["deadline_epoch"] or
-                state.get("stopping") or state.get("terminated")):
+        if state.get("ready") is not True:
+            code = "supervisor_not_ready"
+        elif (state.get("pid") != process.pid or
+              state.get("attempt_id") != attempt["attempt_id"] or
+              state.get("project_id") != self.store.project_id or
+              state.get("attempt_sha256") != attempt["attempt_sha256"] or
+              state.get("deadline_epoch") != attempt["deadline_epoch"] or
+              state.get("policy_sha256") != policy_sha256):
+            code = "supervisor_identity_mismatch"
+        elif state.get("terminated"):
+            code = "supervisor_terminated"
+        elif state.get("stopping"):
+            code = "supervisor_stopping"
+        elif (isinstance(now, bool) or not isinstance(now, (int, float)) or
+              not math.isfinite(now)):
+            code = "supervisor_clock_invalid"
+        elif (isinstance(heartbeat, bool) or not isinstance(heartbeat, (int, float)) or
+              not math.isfinite(heartbeat)):
+            code = "supervisor_heartbeat_invalid"
+        elif now < heartbeat:
+            code = "supervisor_heartbeat_from_future"
+        elif now >= attempt["deadline_epoch"]:
+            code = "supervisor_deadline_elapsed"
+        elif now - heartbeat > SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS:
+            code = "supervisor_heartbeat_stale"
+        else:
+            return
+        if code:
             raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
-                                 "supervisor_heartbeat_stale")
+                                 code)
 
     def _wait_for_gpu_attestation(self, process, directory: Path, attempt: dict,
                                   policy_sha256: str, known_hosts: Path) -> None:
@@ -1052,7 +1070,8 @@ class SerialExecutionEngine:
                                         isinstance(heartbeat, bool) or
                                         not isinstance(heartbeat, (int, float)) or
                                         not math.isfinite(heartbeat) or
-                                        self.clock() < heartbeat or self.clock() - heartbeat > 30):
+                                        self.clock() < heartbeat or
+                                        self.clock() - heartbeat > SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS):
                                     cleanup_status = CleanupStatus.PENDING
                                 else:
                                     deadline = self.monotonic() + cleanup_timeout_seconds
@@ -1081,13 +1100,15 @@ class SerialExecutionEngine:
                                                 isinstance(heartbeat, bool) or
                                                 not isinstance(heartbeat, (int, float)) or
                                                 not math.isfinite(heartbeat) or
-                                                self.clock() < heartbeat or self.clock() - heartbeat > 30):
+                                                self.clock() < heartbeat or
+                                                self.clock() - heartbeat > SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS):
                                             cleanup_status = CleanupStatus.PENDING
                                             break
                                         if heartbeat > last_heartbeat:
                                             last_heartbeat = heartbeat
                                             heartbeat_progress = self.monotonic()
-                                        elif self.monotonic() - heartbeat_progress > 30:
+                                        elif (self.monotonic() - heartbeat_progress >
+                                              SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS):
                                             cleanup_status = CleanupStatus.PENDING
                                             break
                                         self.sleep(min(0.25, max(0, deadline - self.monotonic())))

@@ -17,6 +17,11 @@ from typing import Any
 
 SCHEMA_VERSION = 4
 MAX_DOCUMENT_BYTES = 1_048_576
+# Active supervisor polls can make two sequential bounded RunPod requests
+# (account inventory and exact Pod detail). The 60-second allowance covers
+# their default 20-second deadlines plus one scheduling margin, while keeping
+# a non-advancing supervisor heartbeat finite and detectable.
+SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS = 60
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _PROJECT_ID = re.compile(r"[a-z][a-z0-9-]{2,63}\Z")

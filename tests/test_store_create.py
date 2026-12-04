@@ -231,7 +231,7 @@ class StoreCreateControllerTests(unittest.TestCase):
         def claim_then_stale(attempt_id, **kwargs):
             original_claim(attempt_id, **kwargs)
             state = json.loads(path.read_text(encoding="utf-8"))
-            state["heartbeat_epoch"] = self.now - 60
+            state["heartbeat_epoch"] = self.now - 61
             path.write_text(json.dumps(state), encoding="utf-8")
 
         self.store.claim_create = claim_then_stale

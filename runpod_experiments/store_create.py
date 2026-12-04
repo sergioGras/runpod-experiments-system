@@ -8,7 +8,8 @@ import re
 import time
 
 from runpod_experiments.contracts import (
-    FailureCategory, ResourceKind, encode_document, sha256_bytes,
+    FailureCategory, ResourceKind, SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS,
+    encode_document, sha256_bytes,
     strict_json_loads,
 )
 from runpod_experiments.errors import ExecutionError, ProviderOperation, normalize_provider_error
@@ -50,7 +51,7 @@ class StoreCreateController:
         monotonic=time.monotonic,
         sleep=time.sleep,
         quote_max_age_seconds: int = 60,
-        supervisor_heartbeat_max_age_seconds: int = 30,
+        supervisor_heartbeat_max_age_seconds: int = SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS,
         supervisor_readiness_timeout_seconds: int = 30,
     ):
         if not isinstance(store, ExecutionStore) or not isinstance(state_config, StateStoreConfig):
