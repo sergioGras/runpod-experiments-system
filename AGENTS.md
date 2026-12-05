@@ -42,6 +42,12 @@
 - Preserve unrelated changes. Commit validated milestones with explicit paths;
   never stage the whole tree indiscriminately. Fetch/inspect before a push and
   verify classification/destination. Never force-push or publish private artifacts.
+- For every validated shared defect fix, commit, push to a reviewed branch on
+  the authorized shared remote, and verify that the exact revision is reachable
+  there. Track the affected consumers until each has accepted, committed and
+  pushed its exact pin or recorded why adoption is inapplicable or deferred.
+  Preserve the source and package binding of active and historical runs. Record
+  the revision and blocker if any push or adoption cannot be completed.
 - Record milestone evidence, compatibility impact and incomplete gates honestly.
   Do not describe planned APIs, unrun live paths or baseline old-stack tests as
   completed integrated functionality. Publishing/releasing follows the owner's

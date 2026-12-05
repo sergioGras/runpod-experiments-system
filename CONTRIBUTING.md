@@ -34,11 +34,16 @@ adapter and explain why it cannot be expressed through existing capabilities.
    limits. Update examples/docs and release notes for user-visible behavior.
 5. Build/test the exact candidate artifact when packaging or process loading is
    affected. A detached supervisor must load the same reviewed package as its plan.
-6. Run affected consumer conformance checks and record a disposition for all three
-   consumers: upgrade required, unaffected with reason, or not yet integrated.
-7. Prepare a reviewed version/artifact and update applicable consumer pins, source
-   bindings, instructions and validation evidence. Reconcile state at cutover;
-   never silently replace the package under an active controller.
+6. Commit the validated correction, fetch and inspect the authorized shared
+   remote, push the reviewed branch, and verify the exact revision is reachable.
+   Keep consumer-specific details in the authorized consumer repositories.
+7. Record each known consumer's current pin and whether the correction applies.
+   Run affected consumer conformance checks, then update the exact pin, source
+   bindings, instructions and validation evidence where adoption passes. Commit
+   and push each qualified consumer update to its authorized remote and verify
+   the pushed revision. Record the reason when adoption is inapplicable or
+   deferred, and the prerequisite for a deferred update. Reconcile state at
+   cutover and preserve the package under an active controller.
 
 A provider incident can require immediate exact-run cleanup through the current
 guarded controller. That operational response does not require swapping libraries
