@@ -201,9 +201,12 @@ def pin_first_gpu_host_key(endpoint: SSHRouteEndpoint, known_hosts: Path, *,
     executable = shutil.which("ssh-keyscan")
     if executable is None:
         raise GPUProbeTransportError("gpu_host_key_scanner_missing")
+    # Leave room for ssh-keyscan to report its own deadline and exit before
+    # the process watchdog kills it. OpenSSH's minimum -T is one second.
+    scanner_timeout = max(1, timeout_seconds - 1)
     try:
         output = runner(
-            [executable, "-T", str(timeout_seconds), "-p", str(endpoint.port),
+            [executable, "-T", str(scanner_timeout), "-p", str(endpoint.port),
              "-t", "ed25519", endpoint.host],
             timeout_seconds=timeout_seconds, max_output_bytes=4096)
     except GPUProbeTransportError as exc:

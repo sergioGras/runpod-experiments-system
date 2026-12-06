@@ -70,7 +70,9 @@ provider-reported endpoint and does not verify the first key out of band.
 The supervisor keeps the last sanitized startup phase and diagnostic code in
 its exact-attempt state through an overall attestation deadline and a same-boot
 supervisor restart. This distinguishes provider endpoint discovery, first-use
-host-key scanning, the strict SSH GPU probe, and GPU evidence validation. It
+host-key scanning, the strict SSH GPU probe, and GPU evidence validation. The
+scanner's own timeout leaves one second for it to exit before the hard local
+deadline when the remaining budget permits. It
 never stores raw SSH output or key material as diagnostic text.
 
 If the exact bound Pod is observed missing or terminated before GPU

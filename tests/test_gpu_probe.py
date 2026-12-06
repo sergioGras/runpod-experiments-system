@@ -72,6 +72,22 @@ class GPUProbeTests(unittest.TestCase):
                     runner=lambda *_a, **_kw: b"")
             self.assertEqual(self.known_hosts.read_bytes(), b"")
 
+    def test_host_key_scan_leaves_time_for_the_scanner_to_report_failure(self):
+        self.known_hosts.write_bytes(b"")
+        for hard_limit, scanner_limit in ((8, 7), (4, 3), (1, 1)):
+            def unavailable(argv, *, timeout_seconds, max_output_bytes):
+                self.assertEqual(argv[1:3], ["-T", str(scanner_limit)])
+                self.assertEqual(timeout_seconds, hard_limit)
+                self.assertEqual(max_output_bytes, 4096)
+                raise GPUProbeTransportError("gpu_probe_remote_failed")
+
+            with self.subTest(hard_limit=hard_limit), patch(
+                    "runpod_experiments.gpu_probe.shutil.which", return_value="ssh-keyscan"):
+                with self.assertRaisesRegex(GPUProbeTransportError, "gpu_host_key_scan_nonzero_exit"):
+                    pin_first_gpu_host_key(self.endpoint, self.known_hosts,
+                                           timeout_seconds=hard_limit, runner=unavailable)
+                self.assertEqual(self.known_hosts.read_bytes(), b"")
+
     def test_probe_uses_fixed_read_only_command_and_strict_direct_host_key(self):
         captured = {}
 
