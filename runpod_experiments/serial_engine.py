@@ -304,18 +304,28 @@ class SerialExecutionEngine:
                                  "secret_environment_unavailable") from None
 
     @staticmethod
-    def _read_state(path: Path) -> dict:
-        try:
-            if path.is_symlink() or not path.is_file() or path.stat().st_size > 65_536:
-                raise ValueError
-            state = strict_json_loads(path.read_bytes())
-        except (OSError, ValueError):
-            raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
-                                 "supervisor_state_unavailable") from None
-        if not isinstance(state, dict):
-            raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
-                                 "supervisor_state_malformed")
-        return state
+    def _read_state(path: Path, *, sleep=time.sleep) -> dict:
+        # A detached supervisor atomically replaces this file while the engine
+        # polls it. Windows antivirus/indexing and filesystem filters can
+        # briefly deny a read or expose a replace boundary. Retry that narrow
+        # observation window; a persistent failure still fails closed, and
+        # identity/freshness checks remain the caller's responsibility.
+        delays = (0.025, 0.050, 0.100)
+        for attempt in range(len(delays) + 1):
+            try:
+                if path.is_symlink() or not path.is_file() or path.stat().st_size > 65_536:
+                    raise ValueError
+                state = strict_json_loads(path.read_bytes())
+            except (OSError, ValueError):
+                if attempt < len(delays):
+                    sleep(delays[attempt])
+                    continue
+                raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
+                                     "supervisor_state_unavailable") from None
+            if not isinstance(state, dict):
+                raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
+                                     "supervisor_state_malformed")
+            return state
 
     def _check_supervisor(self, process, directory: Path, attempt: dict,
                           policy_sha256: str) -> None:

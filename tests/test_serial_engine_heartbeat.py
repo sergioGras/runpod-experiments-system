@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from runpod_experiments.contracts import SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS
 from runpod_experiments.errors import ExecutionError
@@ -71,6 +72,52 @@ class SerialEngineSupervisorHeartbeatTests(unittest.TestCase):
             with self.assertRaises(ExecutionError) as caught:
                 self._check(directory)
             self.assertEqual(caught.exception.code, "supervisor_identity_mismatch")
+
+    def test_retries_a_transient_supervisor_state_read_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self._write_state(directory)
+            state_path = Path(directory) / "supervisor.json"
+            original_read_bytes = Path.read_bytes
+            failed_once = False
+
+            def transient_read(path):
+                nonlocal failed_once
+                if path == state_path and not failed_once:
+                    failed_once = True
+                    raise PermissionError("synthetic transient sharing violation")
+                return original_read_bytes(path)
+
+            with patch.object(Path, "read_bytes", transient_read):
+                self.engine._read_state(state_path, sleep=lambda _delay: None)
+                self._check(directory)
+            self.assertTrue(failed_once)
+
+    def test_retries_a_transient_incomplete_atomic_state_observation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self._write_state(directory)
+            state_path = Path(directory) / "supervisor.json"
+            original_read_bytes = Path.read_bytes
+            failed_once = False
+
+            def transient_read(path):
+                nonlocal failed_once
+                if path == state_path and not failed_once:
+                    failed_once = True
+                    return b'{"ready":'
+                return original_read_bytes(path)
+
+            with patch.object(Path, "read_bytes", transient_read):
+                self.engine._read_state(state_path, sleep=lambda _delay: None)
+            self.assertTrue(failed_once)
+
+    def test_persistent_supervisor_state_read_error_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self._write_state(directory)
+            state_path = Path(directory) / "supervisor.json"
+            with patch.object(Path, "read_bytes", side_effect=PermissionError):
+                with self.assertRaises(ExecutionError) as caught:
+                    self.engine._read_state(state_path, sleep=lambda _delay: None)
+            self.assertEqual(caught.exception.code, "supervisor_state_unavailable")
 
 
 if __name__ == "__main__":
