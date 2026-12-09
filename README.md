@@ -38,6 +38,15 @@ runtime through a bounded direct-SSH stdin channel
 and are excluded from command arguments and worker logs. This is synthetic-only
 engineering evidence, not a released or consumer-adopted capability.
 
+The source-corrected retry candidate adds an opt-in finite retry allowance for
+a terminal workload failure after a consumer records a corrected source. The
+store requires the same project/job/approval scope, a changed source digest,
+successful upload, a failed workload stage, successful cleanup and a bounded
+evidence digest. It does not decide whether a scientific result is acceptable;
+the consumer must check that before recording the retry proof. The default is
+zero, existing pre-create retry controls remain separate, and the feature is
+not part of the released package. See the [candidate record](docs/source-corrected-retry-20261209.md).
+
 Detailed design and development documents:
 
 - [Architecture and principles](docs/architecture.md)

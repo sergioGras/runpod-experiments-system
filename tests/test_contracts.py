@@ -241,10 +241,25 @@ class ExecutionContractTests(unittest.TestCase):
         validate_attempt(plan, attempt(plan, attempt_number=4))
         with self.assertRaises(ContractError):
             validate_attempt(plan, attempt(plan, attempt_number=5))
+        source_corrected = RetryPolicy(
+            3, 900, (FailureCategory.TRANSIENT_READ,),
+            max_source_corrected_retries=1)
+        source_corrected_plan = execution_plan(retry=source_corrected)
+        validate_attempt(source_corrected_plan,
+                         attempt(source_corrected_plan, attempt_number=4))
+        with self.assertRaises(ContractError):
+            validate_attempt(source_corrected_plan,
+                             attempt(source_corrected_plan, attempt_number=5))
         with self.assertRaises(ContractError):
             RetryPolicy(3, 900, (FailureCategory.TRANSIENT_READ,),
                         max_precreate_retries=True,
                         precreate_retryable_error_codes=("selected_region_not_available",))
+        with self.assertRaises(ContractError):
+            RetryPolicy(3, 900, (FailureCategory.TRANSIENT_READ,),
+                        max_source_corrected_retries=True)
+        with self.assertRaises(ContractError):
+            RetryPolicy(3, 900, (FailureCategory.TRANSIENT_READ,),
+                        max_source_corrected_retries=4)
         with self.assertRaises(ContractError):
             RetryPolicy(3, 900, (FailureCategory.TRANSIENT_READ,),
                         max_precreate_retries=1)

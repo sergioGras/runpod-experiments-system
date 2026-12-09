@@ -27,6 +27,7 @@ from runpod_experiments.errors import ExecutionError
 from runpod_experiments.execution_store import (
     ExecutionStore, SERIAL_STORE_SCHEMA_VERSION, STORE_SCHEMA_VERSION,
     _execution_plan_matches_document, _project_policy_digest,
+    _source_corrected_retry_policy_compatible,
     _project_policy_from_payload,
 )
 from runpod_experiments.parallel_engine import (
@@ -60,7 +61,8 @@ def plan_for(now: int, *, max_total: int = 1_000_000, max_slots: int = 1,
              hourly_rate: int = 300_000, approval_id: str = "approval-one",
              job_id: str = "research-job", gpu: bool = False,
              max_precreate_retries: int = 0,
-             precreate_retryable_error_codes: tuple[str, ...] = ()) -> ExecutionPlan:
+             precreate_retryable_error_codes: tuple[str, ...] = (),
+             max_source_corrected_retries: int = 0) -> ExecutionPlan:
     project = ProjectPolicy("synthetic-nebula", ("nebula-",), ZERO,
                             ("TEST-HOST",), max_active_resources=max_slots)
     approval = ApprovalScope(
@@ -80,7 +82,8 @@ def plan_for(now: int, *, max_total: int = 1_000_000, max_slots: int = 1,
         RetryPolicy(3, 3600, (FailureCategory.TRANSIENT_READ,
                                FailureCategory.VERIFIED_CAPACITY_REJECTION),
                     max_precreate_retries=max_precreate_retries,
-                    precreate_retryable_error_codes=precreate_retryable_error_codes))
+                    precreate_retryable_error_codes=precreate_retryable_error_codes,
+                    max_source_corrected_retries=max_source_corrected_retries))
 
 
 def attempt_for(plan: ExecutionPlan, attempt_id: str, number: int, now: int) -> AttemptPlan:
@@ -171,6 +174,58 @@ class ExecutionStoreTests(unittest.TestCase):
                 failure_category=FailureCategory.RESOURCE_MISMATCH,
                 evidence_sha256=ONE, plan=plan)
         self.assertEqual(wrong.exception.code, "precreate_retry_not_approved_by_plan")
+
+    def test_source_corrected_retry_requires_failed_cleaned_attempt_and_new_source(self):
+        plan = plan_for(self.now, max_source_corrected_retries=1)
+        for number in (1, 2):
+            attempt, _ = self.reserve(number, plan=plan)
+            self.store.cancel_uncreated(attempt.attempt_id)
+        attempt, _ = self.reserve(3, plan=plan)
+        self.claim_after_preflight(attempt.attempt_id)
+        self.store.bind_pod(attempt.attempt_id, "pod-3", pod_name(3))
+        self.store.append_stage_event(attempt.attempt_id, "upload", StageStatus.STARTED)
+        self.store.append_stage_event(attempt.attempt_id, "upload", StageStatus.SUCCEEDED)
+        self.store.append_stage_event(attempt.attempt_id, "workload", StageStatus.STARTED)
+        self.store.append_stage_event(
+            attempt.attempt_id, "workload", StageStatus.FAILED,
+            failure_category=FailureCategory.WORKLOAD_FAILURE,
+            error_code="workload_exit_nonzero")
+        self.store.append_stage_event(attempt.attempt_id, "cleanup", StageStatus.STARTED)
+        self.store.request_stop(attempt.attempt_id)
+        self.store.confirm_termination(attempt.attempt_id, "pod-3", ONE)
+        self.store.append_stage_event(attempt.attempt_id, "cleanup", StageStatus.SUCCEEDED)
+
+        corrected = replace(plan, source_commit="e" * 40, source_sha256="f" * 64)
+        with self.assertRaises(ExecutionError) as unchanged:
+            self.store.record_source_corrected_failure(attempt.attempt_id, plan, "9" * 64)
+        self.assertEqual(unchanged.exception.code, "source_corrected_retry_scope_mismatch")
+        altered_retry = replace(
+            corrected, retry=replace(corrected.retry, initial_backoff_ms=500))
+        with self.assertRaises(ExecutionError) as changed_policy:
+            self.store.record_source_corrected_failure(
+                attempt.attempt_id, altered_retry, "9" * 64)
+        self.assertEqual(changed_policy.exception.code, "source_corrected_retry_scope_mismatch")
+        self.store.record_source_corrected_failure(attempt.attempt_id, corrected, "9" * 64)
+        retry = attempt_for(corrected, "attempt-4", 4, self.now)
+        self.store.reserve_attempt(corrected, retry, pod_name(4))
+        self.assertEqual(self.store.get_attempt("attempt-4")["state"], "reserved")
+        self.assertTrue(self.store.verify_event_chain())
+        with self.assertRaises(ExecutionError) as ineligible:
+            self.store.record_source_corrected_failure("attempt-4", corrected, "8" * 64)
+        self.assertEqual(ineligible.exception.code,
+                         "source_corrected_retry_workload_not_eligible")
+
+    def test_source_corrected_retry_accepts_only_the_additive_legacy_policy_field(self):
+        prior = plan_for(self.now)
+        prior_payload = json.loads(encode_document("execution_plan", prior))["payload"]
+        prior_payload["retry"].pop("max_source_corrected_retries")
+        corrected = replace(
+            prior, retry=replace(prior.retry, max_source_corrected_retries=1))
+        self.assertTrue(_source_corrected_retry_policy_compatible(prior_payload, corrected))
+        changed_backoff = replace(
+            corrected, retry=replace(corrected.retry, initial_backoff_ms=500))
+        self.assertFalse(_source_corrected_retry_policy_compatible(
+            prior_payload, changed_backoff))
 
     def activate_and_terminate(self, attempt, number=1):
         self.claim_after_preflight(attempt.attempt_id)

@@ -425,6 +425,7 @@ class RetryPolicy:
     maximum_backoff_ms: int = 10_000
     max_precreate_retries: int = 0
     precreate_retryable_error_codes: tuple[str, ...] = ()
+    max_source_corrected_retries: int = 0
 
     def __post_init__(self) -> None:
         for field in ("max_attempts", "max_elapsed_seconds", "initial_backoff_ms",
@@ -445,6 +446,9 @@ class RetryPolicy:
             raise ContractError("pre-create retry codes must be unique sanitized identifiers")
         if bool(self.max_precreate_retries) != bool(self.precreate_retryable_error_codes):
             raise ContractError("pre-create retry limits and error codes must be declared together")
+        if (type(self.max_source_corrected_retries) is not int or
+                not 0 <= self.max_source_corrected_retries <= 3):
+            raise ContractError("max_source_corrected_retries must be between zero and three")
         if not isinstance(self.retryable_categories, tuple):
             raise ContractError("retryable_categories must be an immutable tuple")
         if self.max_attempts > 1 and not self.retryable_categories:
@@ -608,7 +612,8 @@ def validate_attempt(plan: ExecutionPlan, attempt: AttemptPlan) -> None:
     policy_hash = sha256_bytes(encode_document("project_policy", plan.project))
     if (attempt.job_id != plan.job_id or attempt.approval_id != approval.approval_id or
             attempt.attempt_number >
-            plan.retry.max_attempts + plan.retry.max_precreate_retries):
+            plan.retry.max_attempts + plan.retry.max_precreate_retries +
+            plan.retry.max_source_corrected_retries):
         raise ContractError("attempt identity or number exceeds the execution scope")
     if (attempt.selected_resource not in plan.resource_options or
             attempt.selected_region not in attempt.selected_resource.region_ids):
