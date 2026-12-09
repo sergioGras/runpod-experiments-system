@@ -22,6 +22,10 @@ MAX_DOCUMENT_BYTES = 1_048_576
 # their default 20-second deadlines plus one scheduling margin, while keeping
 # a non-advancing supervisor heartbeat finite and detectable.
 SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS = 60
+# Wall-clock epochs can differ slightly across closely scheduled process reads
+# or a time-service correction. Keep future tolerance bounded; the independent
+# supervisor still fails closed if its wall clock moves backwards.
+SUPERVISOR_HEARTBEAT_FUTURE_SKEW_SECONDS = 2
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _PROJECT_ID = re.compile(r"[a-z][a-z0-9-]{2,63}\Z")

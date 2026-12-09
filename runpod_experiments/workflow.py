@@ -5,7 +5,10 @@ import subprocess
 import time
 from pathlib import Path
 
-from runpod_experiments.contracts import SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS
+from runpod_experiments.contracts import (
+    SUPERVISOR_HEARTBEAT_FUTURE_SKEW_SECONDS,
+    SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS,
+)
 from runpod_experiments.remote_process import start_python
 from runpod_experiments.collection_process import launch as launch_collector
 from runpod_experiments.upload import upload_bundle
@@ -47,7 +50,8 @@ def run_owned_workload(client, ledger, attempt_id, project_id, store, *, source_
             heartbeat_fresh = (
                 isinstance(heartbeat, (int, float))
                 and not isinstance(heartbeat, bool)
-                and 0 <= clock() - heartbeat <= SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS
+                and -SUPERVISOR_HEARTBEAT_FUTURE_SKEW_SECONDS <= clock() - heartbeat
+                <= SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS
             )
             if not heartbeat_fresh or state.get("stopping"):
                 raise RuntimeError("Independent supervisor is stale or stopping")

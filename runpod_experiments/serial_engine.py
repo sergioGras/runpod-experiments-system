@@ -15,6 +15,7 @@ from runpod_experiments.collection_process import launch_execution_store
 from runpod_experiments.contracts import (
     BillingStatus, CleanupStatus, ExecutionOutcome, ExecutionPlan,
     FailureCategory, OperationalStatus, ResourceKind, ScientificVerdict, StageEvent, StageStatus,
+    SUPERVISOR_HEARTBEAT_FUTURE_SKEW_SECONDS,
     SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS, TransferDirection, encode_document,
     sha256_bytes, strict_json_loads,
 )
@@ -354,7 +355,7 @@ class SerialExecutionEngine:
         elif (isinstance(heartbeat, bool) or not isinstance(heartbeat, (int, float)) or
               not math.isfinite(heartbeat)):
             code = "supervisor_heartbeat_invalid"
-        elif now < heartbeat:
+        elif heartbeat - now > SUPERVISOR_HEARTBEAT_FUTURE_SKEW_SECONDS:
             code = "supervisor_heartbeat_from_future"
         elif now >= attempt["deadline_epoch"]:
             code = "supervisor_deadline_elapsed"
@@ -1080,7 +1081,7 @@ class SerialExecutionEngine:
                                         isinstance(heartbeat, bool) or
                                         not isinstance(heartbeat, (int, float)) or
                                         not math.isfinite(heartbeat) or
-                                        self.clock() < heartbeat or
+                                        self.clock() < heartbeat - SUPERVISOR_HEARTBEAT_FUTURE_SKEW_SECONDS or
                                         self.clock() - heartbeat > SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS):
                                     cleanup_status = CleanupStatus.PENDING
                                 else:
@@ -1110,7 +1111,7 @@ class SerialExecutionEngine:
                                                 isinstance(heartbeat, bool) or
                                                 not isinstance(heartbeat, (int, float)) or
                                                 not math.isfinite(heartbeat) or
-                                                self.clock() < heartbeat or
+                                                self.clock() < heartbeat - SUPERVISOR_HEARTBEAT_FUTURE_SKEW_SECONDS or
                                                 self.clock() - heartbeat > SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS):
                                             cleanup_status = CleanupStatus.PENDING
                                             break

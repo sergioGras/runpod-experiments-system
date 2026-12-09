@@ -1,6 +1,8 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from runpod_experiments.workflow import run_owned_workload, reconcile_cleanup
@@ -9,6 +11,49 @@ from runpod_experiments.runpod import ProviderError
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_accepts_small_future_supervisor_heartbeat_skew_during_workload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "supervisor.json").write_text(
+                json.dumps({"heartbeat_epoch": 1001, "stopping": False}),
+                encoding="utf-8",
+            )
+
+            class FinishedProcess:
+                returncode = 0
+
+                def __init__(self):
+                    self.codes = iter((None, 0, 0))
+
+                def poll(self):
+                    return next(self.codes)
+
+            class Collector:
+                def poll(self):
+                    return None
+
+                def wait(self, timeout=None):
+                    return None
+
+            store = SimpleNamespace(directory=root)
+            ledger = SimpleNamespace(path=root / "execution.sqlite3")
+            supervisor = SimpleNamespace(poll=lambda: None)
+            with patch("runpod_experiments.workflow.upload_bundle"), \
+                    patch("runpod_experiments.workflow.launch_collector",
+                          return_value=Collector()), \
+                    patch("runpod_experiments.workflow.start_python",
+                          return_value=FinishedProcess()):
+                result = run_owned_workload(
+                    None, ledger, "attempt", "project", store,
+                    source_root=root, manifest={"run.py": "sha256"},
+                    key_file=root / "key", known_hosts=root / "known_hosts",
+                    remote_root="/work", script="run.py", arguments=(),
+                    timeout_seconds=5, result_names=(), control_directory=root,
+                    supervisor=supervisor, clock=lambda: 1000, sleep=lambda _delay: None,
+                )
+
+            self.assertEqual(result["exit_code"], 0)
+
     def test_failed_upload_still_requests_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:
             with patch("runpod_experiments.workflow.upload_bundle", side_effect=RuntimeError("failure")):

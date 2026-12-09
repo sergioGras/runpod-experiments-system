@@ -8,7 +8,8 @@ import re
 import time
 
 from runpod_experiments.contracts import (
-    FailureCategory, ResourceKind, SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS,
+    FailureCategory, ResourceKind, SUPERVISOR_HEARTBEAT_FUTURE_SKEW_SECONDS,
+    SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS,
     encode_document, sha256_bytes,
     strict_json_loads,
 )
@@ -132,7 +133,8 @@ class StoreCreateController:
         if (isinstance(heartbeat, bool) or not isinstance(heartbeat, (int, float)) or
                 not math.isfinite(heartbeat) or isinstance(now, bool) or
                 not isinstance(now, (int, float)) or not math.isfinite(now) or
-                now >= attempt["deadline_epoch"] or now < heartbeat or
+                now >= attempt["deadline_epoch"] or
+                now < heartbeat - SUPERVISOR_HEARTBEAT_FUTURE_SKEW_SECONDS or
                 now - heartbeat > self.supervisor_heartbeat_max_age_seconds):
             raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
                                  "supervisor_heartbeat_stale")

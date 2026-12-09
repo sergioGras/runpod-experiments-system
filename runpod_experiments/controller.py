@@ -7,7 +7,10 @@ from decimal import Decimal, ROUND_CEILING
 from pathlib import Path
 
 from runpod_experiments.attempts import AttemptError
-from runpod_experiments.contracts import SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS
+from runpod_experiments.contracts import (
+    SUPERVISOR_HEARTBEAT_FUTURE_SKEW_SECONDS,
+    SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS,
+)
 from runpod_experiments.planning import runtime_from_remaining
 from runpod_experiments.resource_policy import ResourcePolicy, request_hash
 
@@ -74,7 +77,8 @@ def create_attempt(client, ledger, registry, budget, attempt_id, project_id, req
         heartbeat_age = None
     else:
         heartbeat_age = supervisor_now - heartbeat
-        if heartbeat_age < 0: failures.append("heartbeat_from_future")
+        if heartbeat_age < -SUPERVISOR_HEARTBEAT_FUTURE_SKEW_SECONDS:
+            failures.append("heartbeat_from_future")
         if heartbeat_age > SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS:
             failures.append("heartbeat_stale")
     if failures:

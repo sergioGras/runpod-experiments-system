@@ -5,7 +5,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from runpod_experiments.contracts import SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS
+from runpod_experiments.contracts import (
+    SUPERVISOR_HEARTBEAT_FUTURE_SKEW_SECONDS,
+    SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS,
+)
 from runpod_experiments.errors import ExecutionError
 from runpod_experiments.serial_engine import SerialExecutionEngine
 
@@ -48,6 +51,24 @@ class SerialEngineSupervisorHeartbeatTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self._write_state(directory)
             self._check(directory)
+
+    def test_accepts_heartbeat_with_small_future_clock_skew(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self._write_state(
+                directory,
+                heartbeat_epoch=self.now + SUPERVISOR_HEARTBEAT_FUTURE_SKEW_SECONDS,
+            )
+            self._check(directory)
+
+    def test_rejects_heartbeat_beyond_future_clock_skew_allowance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self._write_state(
+                directory,
+                heartbeat_epoch=self.now + SUPERVISOR_HEARTBEAT_FUTURE_SKEW_SECONDS + 0.001,
+            )
+            with self.assertRaises(ExecutionError) as caught:
+                self._check(directory)
+            self.assertEqual(caught.exception.code, "supervisor_heartbeat_from_future")
 
     def test_rejects_heartbeat_older_than_the_bounded_maximum_age(self):
         with tempfile.TemporaryDirectory() as directory:
