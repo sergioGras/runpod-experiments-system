@@ -39,12 +39,20 @@ the exact Pod and billing exposure, check its local evidence for a completed
 result, and enforce the approved aggregate budget before it records the proof.
 The default-zero setting leaves existing users on their prior behavior.
 
+A source correction may change transfer hashes and file sizes only while the
+exact member paths and upload/download directions remain the same and both
+original finite byte caps remain unchanged. The typed proof records hashes of
+both manifest payloads. This checks the transfer envelope, not file contents;
+the consumer must still review every changed file against the approved data
+boundary before upload.
+
 ## Offline validation
 
 The final candidate was compiled and the contract suite passed 29 tests. The
 full execution-store suite passed 65 tests, including a synthetic source correction
-after a terminal workload failure, rejection of an unchanged source, rejection
-of an ineligible attempt, a changed retry-policy rejection, acceptance of the
+after a terminal workload failure, accepting changed file hashes within an
+unchanged transfer envelope, rejecting an added manifest member, an unchanged
+source, an ineligible attempt and a changed retry policy, acceptance of the
 single additive legacy field, and preservation of the existing pre-create retry
 proof path. It also rejects a second pre-create reservation when the separate
 source-correction allowance remains available. These tests use local SQLite

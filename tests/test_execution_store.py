@@ -28,6 +28,7 @@ from runpod_experiments.execution_store import (
     ExecutionStore, SERIAL_STORE_SCHEMA_VERSION, STORE_SCHEMA_VERSION,
     _execution_plan_matches_document, _project_policy_digest,
     _source_corrected_retry_policy_compatible,
+    _source_corrected_transfer_compatible,
     _project_policy_from_payload,
 )
 from runpod_experiments.parallel_engine import (
@@ -176,7 +177,12 @@ class ExecutionStoreTests(unittest.TestCase):
         self.assertEqual(wrong.exception.code, "precreate_retry_not_approved_by_plan")
 
     def test_source_corrected_retry_requires_failed_cleaned_attempt_and_new_source(self):
-        plan = plan_for(self.now, max_source_corrected_retries=1)
+        plan = replace(
+            plan_for(self.now, max_source_corrected_retries=1),
+            transfers=TransferManifest((
+                ManifestFile("bootstrap.py", "1" * 64, 12, TransferDirection.UPLOAD),
+                ManifestFile("result.json", "2" * 64, 0, TransferDirection.DOWNLOAD),
+            ), 1024, 4096))
         for number in (1, 2):
             attempt, _ = self.reserve(number, plan=plan)
             self.store.cancel_uncreated(attempt.attempt_id)
@@ -195,7 +201,14 @@ class ExecutionStoreTests(unittest.TestCase):
         self.store.confirm_termination(attempt.attempt_id, "pod-3", ONE)
         self.store.append_stage_event(attempt.attempt_id, "cleanup", StageStatus.SUCCEEDED)
 
-        corrected = replace(plan, source_commit="e" * 40, source_sha256="f" * 64)
+        corrected = replace(
+            plan, source_commit="e" * 40, source_sha256="f" * 64,
+            transfers=TransferManifest((
+                ManifestFile("bootstrap.py", "3" * 64, 18, TransferDirection.UPLOAD),
+                ManifestFile("result.json", "4" * 64, 0, TransferDirection.DOWNLOAD),
+            ), 1024, 4096))
+        prior_payload = json.loads(encode_document("execution_plan", plan))["payload"]
+        self.assertTrue(_source_corrected_transfer_compatible(prior_payload, corrected))
         with self.assertRaises(ExecutionError) as unchanged:
             self.store.record_source_corrected_failure(attempt.attempt_id, plan, "9" * 64)
         self.assertEqual(unchanged.exception.code, "source_corrected_retry_scope_mismatch")
@@ -205,6 +218,18 @@ class ExecutionStoreTests(unittest.TestCase):
             self.store.record_source_corrected_failure(
                 attempt.attempt_id, altered_retry, "9" * 64)
         self.assertEqual(changed_policy.exception.code, "source_corrected_retry_scope_mismatch")
+        expanded_manifest = replace(
+            corrected, transfers=TransferManifest((
+                ManifestFile("bootstrap.py", "3" * 64, 18, TransferDirection.UPLOAD),
+                ManifestFile("private.bin", "5" * 64, 8, TransferDirection.UPLOAD),
+                ManifestFile("result.json", "4" * 64, 0, TransferDirection.DOWNLOAD),
+            ), 1024, 4096))
+        self.assertFalse(_source_corrected_transfer_compatible(
+            prior_payload, expanded_manifest))
+        with self.assertRaises(ExecutionError) as widened_manifest:
+            self.store.record_source_corrected_failure(
+                attempt.attempt_id, expanded_manifest, "9" * 64)
+        self.assertEqual(widened_manifest.exception.code, "source_corrected_retry_scope_mismatch")
         self.store.record_source_corrected_failure(attempt.attempt_id, corrected, "9" * 64)
         retry = attempt_for(corrected, "attempt-4", 4, self.now)
         self.store.reserve_attempt(corrected, retry, pod_name(4))

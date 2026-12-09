@@ -81,6 +81,66 @@ def _source_corrected_retry_policy_compatible(
     return prior_retry == current_retry
 
 
+def _source_corrected_transfer_compatible(
+    prior_plan: dict[str, Any], plan: ExecutionPlan,
+) -> bool:
+    """Allow corrected file contents only within the original transfer envelope.
+
+    Source fixes can change hashes and file sizes. They may not add/remove a
+    member, change its direction, or increase either finite byte cap. Consumers
+    remain responsible for reviewing the actual source and data classifications.
+    """
+    prior = prior_plan.get("transfers")
+    if not isinstance(prior, dict):
+        return False
+    try:
+        current_plan = decode_document(
+            encode_document("execution_plan", plan), expected_kind="execution_plan")
+        current = current_plan["transfers"]
+        prior_file_cap = prior["max_file_bytes"]
+        prior_total_cap = prior["max_total_bytes"]
+        prior_files = prior["files"]
+        current_files = plan.transfers.files
+        if (type(prior_file_cap) is not int or type(prior_total_cap) is not int or
+                prior_file_cap != plan.transfers.max_file_bytes or
+                prior_total_cap != plan.transfers.max_total_bytes or
+                not isinstance(prior_files, list) or len(prior_files) != len(current_files)):
+            return False
+        prior_members = {}
+        for item in prior_files:
+            if (not isinstance(item, dict) or
+                    set(item) != {"path", "sha256", "size_bytes", "direction"} or
+                    not isinstance(item["path"], str) or
+                    item["direction"] not in {"upload", "download"} or
+                    type(item["size_bytes"]) is not int or item["size_bytes"] < 0 or
+                    not isinstance(item["sha256"], str) or item["path"] in prior_members):
+                return False
+            prior_members[item["path"]] = item["direction"]
+        current_members = {item.path: item.direction.value for item in current_files}
+        if prior_members != current_members:
+            return False
+        if (any(item.size_bytes > prior_file_cap for item in current_files) or
+                sum(item.size_bytes for item in current_files) > prior_total_cap or
+                current.get("max_file_bytes") != prior_file_cap or
+                current.get("max_total_bytes") != prior_total_cap):
+            return False
+        return True
+    except (ContractError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _source_corrected_transfer_sha256(plan_or_payload: ExecutionPlan | dict[str, Any]) -> str:
+    if isinstance(plan_or_payload, ExecutionPlan):
+        payload = decode_document(
+            encode_document("execution_plan", plan_or_payload),
+            expected_kind="execution_plan")["transfers"]
+    else:
+        payload = plan_or_payload.get("transfers")
+    if not isinstance(payload, dict):
+        raise ContractError("source-corrected transfer manifest is malformed")
+    return sha256_bytes(canonical_json_bytes(payload))
+
+
 def _source_corrected_failure_stages(events: tuple[StageEvent, ...]) -> bool:
     uploads = [event for event in events if event.stage == "upload"]
     workloads = [event for event in events if event.stage == "workload"]
@@ -829,6 +889,7 @@ class ExecutionStore:
                 "approval_id", "approval_scope_sha256", "attempt_number",
                 "attempt_sha256", "error_code", "evidence_sha256",
                 "failure_category", "prior_source_sha256", "retry_source_sha256",
+                "prior_transfer_manifest_sha256", "retry_transfer_manifest_sha256",
                 "retry_policy_sha256",
             }
             stage_rows = db.execute("""SELECT payload FROM execution_events
@@ -864,6 +925,11 @@ class ExecutionStore:
                 proof.get("retry_source_sha256") == plan.source_sha256 and
                 prior_source != plan.source_sha256 and
                 _source_corrected_retry_policy_compatible(prior_plan, plan) and
+                _source_corrected_transfer_compatible(prior_plan, plan) and
+                proof.get("prior_transfer_manifest_sha256") ==
+                _source_corrected_transfer_sha256(prior_plan) and
+                proof.get("retry_transfer_manifest_sha256") ==
+                _source_corrected_transfer_sha256(plan) and
                 proof.get("retry_policy_sha256") == _source_corrected_retry_binding(plan) and
                 isinstance(proof.get("evidence_sha256"), str) and
                 re.fullmatch(r"[0-9a-f]{64}", proof["evidence_sha256"]) is not None and
@@ -1529,7 +1595,8 @@ class ExecutionStore:
                     row["state"] != "terminated" or row["create_claimed"] != 1 or
                     row["pod_id"] is None or row["terminated_epoch"] is None or
                     prior_source == plan.source_sha256 or
-                    not _source_corrected_retry_policy_compatible(prior_plan, plan)):
+                    not _source_corrected_retry_policy_compatible(prior_plan, plan) or
+                    not _source_corrected_transfer_compatible(prior_plan, plan)):
                 raise ExecutionError(FailureCategory.CONFIGURATION,
                                      "source_corrected_retry_scope_mismatch")
             payload = {
@@ -1542,6 +1609,10 @@ class ExecutionStore:
                 "failure_category": FailureCategory.WORKLOAD_FAILURE.value,
                 "prior_source_sha256": prior_source,
                 "retry_source_sha256": plan.source_sha256,
+                "prior_transfer_manifest_sha256":
+                    _source_corrected_transfer_sha256(prior_plan),
+                "retry_transfer_manifest_sha256":
+                    _source_corrected_transfer_sha256(plan),
                 "retry_policy_sha256": retry_sha256,
             }
             existing = db.execute("""SELECT payload FROM execution_events
