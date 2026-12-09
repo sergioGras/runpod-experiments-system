@@ -5,17 +5,19 @@ Date: 2026-12-09. The final code commit is pushed on the reviewed
 exact pin after installation, source binding and offline acceptance; provider
 retry execution remains consumer-owned.
 
-Final source candidate commit: `747ba07e77dd9ec5200a0b339547a34900c02052`.
-The earlier `e765cd5` candidate was superseded before consumer adoption when
-review found that total extra reservations were bounded but the pre-create and
-source-corrected retry classes were not counted independently. The final wheel
-is 143,761 bytes, SHA-256
-`d446384947cfed8f3af896e081c8ea3193c92d5dd139aa855cc9c1c8dc4388f7`. A clean
-Python 3.12 install from that wheel passed 29 contract tests and 65
-execution-store tests. Its installed 42-module package tree is
-`3589b178f37152419a156a3a9e1f8b8bc9da82b1001b422d85c512a81add5b73`. The
-47-member wheel contains no tests, consumer data, or run artifacts. This is
-local synthetic validation; no provider was accessed.
+Final source candidate commit: `a13b4b190bd4a243cabeeb0ef1b5a604adfd7e3c`.
+It extends `747ba07e77dd9ec5200a0b339547a34900c02052`, which independently
+bounded pre-create and source-corrected retries. Consumer acceptance exposed a
+second gap: rebuilding file hashes and sizes under the same approved transfer
+envelope still failed the retry scope check. The new candidate verifies exact
+paths, directions and byte ceilings while binding both manifest hashes. Its
+wheel is 144,484 bytes, SHA-256
+`e017970885e0afc710597a4d209f306abde1476771de6a3530bc8d07cbd9fb88`. A clean
+Python 3.12 install from the exact VCS revision passed the 29 contract tests
+and 65 execution-store tests. Its installed 42-module package tree is
+`33cff92ee50f23ad650f73bcb3f1ba3fd57bb87bf68e5f0074891951d5e9cdac`. The
+wheel contains no tests, consumer data or run artifacts. Validation used
+synthetic local fixtures; no provider was accessed.
 
 ## Contract
 
@@ -64,7 +66,7 @@ directory-symlink capability skip.
 
 | Consumer | Current package pin | Applicability and disposition |
 | --- | --- | --- |
-| Partition | `747ba07e77dd9ec5200a0b339547a34900c02052` | Adopted by R4 v3 after the exact VCS install, package-tree hash check, in-scope source rebind and offline R4 acceptance passed. The source-corrected allowance stays opt-in and bounded by that consumer's approval and controller. |
+| Partition | `a13b4b190bd4a243cabeeb0ef1b5a604adfd7e3c` | Adopted by R4 v3 after the exact VCS install and package-tree hash check. Consumer source `1143cd0` preserves the approved scope and binds the exact transfer envelope; the 11-test R4 suite and supporting offline checks pass. The allowance stays opt-in and bounded by that consumer's approval and controller. |
 | Hybrid | `7b05d905d9526e3fc9c459c43b97b460409cc4c7` | No current source-corrected retry use case is recorded. The default remains zero; keep the pin and revisit only if a reviewed Hybrid run requires a corrected-source retry and its own exact guard and source binding pass. |
 | MIAP | `45bd66259d9a3dad4603509fb0678a0c73ee14dc` | No current source-corrected retry use case is recorded. Existing batch recovery and retry policy remain unchanged; keep the pin and revisit only for a named MIAP correction workflow with offline acceptance and source binding. |
 
