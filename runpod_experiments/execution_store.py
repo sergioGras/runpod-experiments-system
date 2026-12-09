@@ -741,6 +741,22 @@ class ExecutionStore:
                     for index, row in enumerate(rows, start=1))):
             raise ExecutionError(FailureCategory.CONFIGURATION,
                                  "precreate_retry_attempt_sequence_invalid")
+        prior_precreate_retries = 0
+        prior_source_corrected_retries = 0
+        for extra_number in range(plan.retry.max_attempts + 1,
+                                  attempt.attempt_number):
+            previous = rows[extra_number - 2]
+            retry_proofs = db.execute("""SELECT event_type FROM execution_events
+                WHERE entity_type='attempt_retry' AND entity_id=? AND event_type IN (
+                    'failure_recorded','source_corrected_failure_recorded')
+                ORDER BY sequence""", (previous["attempt_id"],)).fetchall()
+            if len(retry_proofs) != 1:
+                raise ExecutionError(FailureCategory.CONFIGURATION,
+                                     "retry_extra_history_invalid")
+            if retry_proofs[0]["event_type"] == "failure_recorded":
+                prior_precreate_retries += 1
+            else:
+                prior_source_corrected_retries += 1
         prior = rows[-1] if rows else None
         if prior is None or prior["attempt_number"] != attempt.attempt_number - 1:
             raise ExecutionError(FailureCategory.CONFIGURATION,
@@ -765,6 +781,15 @@ class ExecutionStore:
                 raise ExecutionError(FailureCategory.CONFIGURATION,
                                      "source_corrected_retry_lifecycle_invalid")
             proof_type = "source_corrected_failure_recorded"
+        if (proof_type == "failure_recorded" and
+                prior_precreate_retries >= plan.retry.max_precreate_retries):
+            raise ExecutionError(FailureCategory.CONFIGURATION,
+                                 "precreate_retry_limit_exceeded")
+        if (proof_type == "source_corrected_failure_recorded" and
+                prior_source_corrected_retries >=
+                plan.retry.max_source_corrected_retries):
+            raise ExecutionError(FailureCategory.CONFIGURATION,
+                                 "source_corrected_retry_limit_exceeded")
         proof_rows = db.execute("""SELECT sequence,payload FROM execution_events
             WHERE entity_type='attempt_retry' AND entity_id=? AND event_type=?
             ORDER BY sequence""", (prior["attempt_id"], proof_type)).fetchall()

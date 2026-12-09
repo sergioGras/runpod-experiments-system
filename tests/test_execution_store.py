@@ -227,6 +227,39 @@ class ExecutionStoreTests(unittest.TestCase):
         self.assertFalse(_source_corrected_retry_policy_compatible(
             prior_payload, changed_backoff))
 
+    def test_extra_reservations_enforce_precreate_and_source_retry_classes_separately(self):
+        code = "selected_region_not_available"
+        plan = plan_for(
+            self.now, max_precreate_retries=1,
+            precreate_retryable_error_codes=(code,),
+            max_source_corrected_retries=1)
+        for number in (1, 2):
+            attempt, _exposure = self.reserve(number, plan=plan)
+            self.store.cancel_uncreated(attempt.attempt_id)
+        attempt, _exposure = self.reserve(3, plan=plan)
+        self.store.append_stage_event(
+            attempt.attempt_id, "create", StageStatus.FAILED,
+            failure_category=FailureCategory.RESOURCE_MISMATCH, error_code=code)
+        self.store.record_precreate_failure(
+            attempt.attempt_id, code, failure_category=FailureCategory.RESOURCE_MISMATCH,
+            evidence_sha256="7" * 64, plan=plan)
+        self.store.cancel_uncreated(attempt.attempt_id)
+
+        fourth = attempt_for(plan, "attempt-4", 4, self.now)
+        self.store.reserve_attempt(plan, fourth, pod_name(4))
+        self.store.append_stage_event(
+            "attempt-4", "create", StageStatus.FAILED,
+            failure_category=FailureCategory.RESOURCE_MISMATCH, error_code=code)
+        self.store.record_precreate_failure(
+            "attempt-4", code, failure_category=FailureCategory.RESOURCE_MISMATCH,
+            evidence_sha256="8" * 64, plan=plan)
+        self.store.cancel_uncreated("attempt-4")
+
+        fifth = attempt_for(plan, "attempt-5", 5, self.now)
+        with self.assertRaises(ExecutionError) as exhausted:
+            self.store.reserve_attempt(plan, fifth, pod_name(5))
+        self.assertEqual(exhausted.exception.code, "precreate_retry_limit_exceeded")
+
     def activate_and_terminate(self, attempt, number=1):
         self.claim_after_preflight(attempt.attempt_id)
         self.store.bind_pod(attempt.attempt_id, f"pod-{number}", pod_name(number))
