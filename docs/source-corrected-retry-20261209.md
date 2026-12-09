@@ -4,13 +4,15 @@ Date: 2026-12-09. Status: implemented and locally verified in the isolated
 `codex/source-corrected-retry-20261209` worktree; not released and not yet
 consumer-adopted at this record's creation.
 
-Candidate source commit: `e765cd52cd1f57ab7dbce71adb796873061e9125`. Its full
-source suite passed 268 tests with one Windows directory-symlink capability
-skip. The wheel built from that commit is 143,511 bytes, SHA-256
-`0def90d77799b7e76c7fe892d3b2f67660ad069ad8dd9f3de77e20691f446c1e`. A clean
-Python 3.12 install from that wheel passed 29 contract tests and 64
-execution-store tests. The installed 42-module package tree is
-`3556ab6b81071adcd63bb25803bc63e118f9d1e232f53656709ab3a3bb4cd9da`; the
+Final source candidate commit: `747ba07e77dd9ec5200a0b339547a34900c02052`.
+The earlier `e765cd5` candidate was superseded before consumer adoption when
+review found that total extra reservations were bounded but the pre-create and
+source-corrected retry classes were not counted independently. The final wheel
+is 143,761 bytes, SHA-256
+`d446384947cfed8f3af896e081c8ea3193c92d5dd139aa855cc9c1c8dc4388f7`. A clean
+Python 3.12 install from that wheel passed 29 contract tests and 65
+execution-store tests. Its installed 42-module package tree is
+`3589b178f37152419a156a3a9e1f8b8bc9da82b1001b422d85c512a81add5b73`. The
 47-member wheel contains no tests, consumer data, or run artifacts. This is
 local synthetic validation; no provider was accessed.
 
@@ -38,14 +40,16 @@ The default-zero setting leaves existing users on their prior behavior.
 
 ## Offline validation
 
-The candidate was compiled and the contract suite passed 29 tests. The full
-execution-store suite passed 64 tests, including a synthetic source correction
+The final candidate was compiled and the contract suite passed 29 tests. The
+full execution-store suite passed 65 tests, including a synthetic source correction
 after a terminal workload failure, rejection of an unchanged source, rejection
 of an ineligible attempt, a changed retry-policy rejection, acceptance of the
 single additive legacy field, and preservation of the existing pre-create retry
-proof path. These tests use local SQLite and synthetic events; they make no
-provider calls and authorize no resource use. The full library suite also
-passed 268 tests with one Windows directory-symlink capability skip.
+proof path. It also rejects a second pre-create reservation when the separate
+source-correction allowance remains available. These tests use local SQLite
+and synthetic events; they make no provider calls and authorize no resource
+use. The full library suite passed 269 tests with one Windows
+directory-symlink capability skip.
 
 ## Consumer assessment
 
