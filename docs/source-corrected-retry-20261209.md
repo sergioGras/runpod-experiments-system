@@ -1,8 +1,9 @@
 # Source-corrected retry candidate
 
-Date: 2026-12-09. Status: implemented and locally verified in the isolated
-`codex/source-corrected-retry-20261209` worktree; not released and not yet
-consumer-adopted at this record's creation.
+Date: 2026-12-09. The final code commit is pushed on the reviewed
+`codex/source-corrected-retry-20261209` branch. Partition R4 v3 adopted the
+exact pin after installation, source binding and offline acceptance; provider
+retry execution remains consumer-owned.
 
 Final source candidate commit: `747ba07e77dd9ec5200a0b339547a34900c02052`.
 The earlier `e765cd5` candidate was superseded before consumer adoption when
@@ -55,7 +56,7 @@ directory-symlink capability skip.
 
 | Consumer | Current package pin | Applicability and disposition |
 | --- | --- | --- |
-| Partition | `979304c7fb619031ee1f7dd7cd8eca5cf8eb2539` | Applicable to the approved R4 recovery after its recorded pre-worker runtime failure. Adopt only after the installed candidate, source binding, controller guards and offline R4 acceptance pass. Preserve the active attempt and approval history. |
+| Partition | `747ba07e77dd9ec5200a0b339547a34900c02052` | Adopted by R4 v3 after the exact VCS install, package-tree hash check, in-scope source rebind and offline R4 acceptance passed. The source-corrected allowance stays opt-in and bounded by that consumer's approval and controller. |
 | Hybrid | `7b05d905d9526e3fc9c459c43b97b460409cc4c7` | No current source-corrected retry use case is recorded. The default remains zero; keep the pin and revisit only if a reviewed Hybrid run requires a corrected-source retry and its own exact guard and source binding pass. |
 | MIAP | `45bd66259d9a3dad4603509fb0678a0c73ee14dc` | No current source-corrected retry use case is recorded. Existing batch recovery and retry policy remain unchanged; keep the pin and revisit only for a named MIAP correction workflow with offline acceptance and source binding. |
 
