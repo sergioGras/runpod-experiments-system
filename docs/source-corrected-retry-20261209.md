@@ -4,6 +4,16 @@ Date: 2026-12-09. Status: implemented and locally verified in the isolated
 `codex/source-corrected-retry-20261209` worktree; not released and not yet
 consumer-adopted at this record's creation.
 
+Candidate source commit: `e765cd52cd1f57ab7dbce71adb796873061e9125`. Its full
+source suite passed 268 tests with one Windows directory-symlink capability
+skip. The wheel built from that commit is 143,511 bytes, SHA-256
+`0def90d77799b7e76c7fe892d3b2f67660ad069ad8dd9f3de77e20691f446c1e`. A clean
+Python 3.12 install from that wheel passed 29 contract tests and 64
+execution-store tests. The installed 42-module package tree is
+`3556ab6b81071adcd63bb25803bc63e118f9d1e232f53656709ab3a3bb4cd9da`; the
+47-member wheel contains no tests, consumer data, or run artifacts. This is
+local synthetic validation; no provider was accessed.
+
 ## Contract
 
 `RetryPolicy.max_source_corrected_retries` defaults to zero and accepts only a
@@ -35,8 +45,7 @@ of an ineligible attempt, a changed retry-policy rejection, acceptance of the
 single additive legacy field, and preservation of the existing pre-create retry
 proof path. These tests use local SQLite and synthetic events; they make no
 provider calls and authorize no resource use. The full library suite also
-passed 268 tests with one Windows directory-symlink capability skip. A clean
-installed-artifact check remains required before this revision is adopted.
+passed 268 tests with one Windows directory-symlink capability skip.
 
 ## Consumer assessment
 
