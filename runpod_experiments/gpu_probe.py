@@ -188,26 +188,45 @@ def _frame_outputs(raw: bytes) -> tuple[bytes, bytes]:
 
 
 def pin_first_gpu_host_key(endpoint: SSHRouteEndpoint, known_hosts: Path, *,
-                           timeout_seconds: int, runner=_run_bounded) -> str:
+                           timeout_seconds: int, runner=_run_bounded,
+                           scanner_executable: str | Path | None = None,
+                           quiet: bool = False) -> str:
     """Scan only the already verified direct endpoint. Send no credentials or commands."""
     if not isinstance(endpoint, SSHRouteEndpoint) or endpoint.route != "direct":
         raise GPUProbeTransportError("gpu_host_key_policy_invalid")
     if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 8:
         raise ValueError("Host key scan timeout must be between 1 and 8 seconds")
+    if type(quiet) is not bool or (quiet and scanner_executable is None):
+        raise GPUProbeTransportError("gpu_host_key_policy_invalid")
     target = Path(known_hosts)
     if (target.is_symlink() or not target.is_file() or target.stat().st_size != 0
             or target.resolve() != target.absolute()):
         raise GPUProbeTransportError("gpu_host_key_policy_invalid")
-    executable = shutil.which("ssh-keyscan")
-    if executable is None:
-        raise GPUProbeTransportError("gpu_host_key_scanner_missing")
+    if scanner_executable is None:
+        executable = shutil.which("ssh-keyscan")
+        if executable is None:
+            raise GPUProbeTransportError("gpu_host_key_scanner_missing")
+    else:
+        candidate = Path(scanner_executable)
+        try:
+            if (not candidate.is_absolute() or candidate.is_symlink() or
+                    not candidate.is_file() or
+                    candidate.resolve(strict=True) != candidate.absolute()):
+                raise ValueError
+        except (OSError, RuntimeError, ValueError):
+            raise GPUProbeTransportError("gpu_host_key_scanner_missing") from None
+        executable = str(candidate)
     # Leave room for ssh-keyscan to report its own deadline and exit before
     # the process watchdog kills it. OpenSSH's minimum -T is one second.
     scanner_timeout = max(1, timeout_seconds - 1)
     try:
+        argv = [executable]
+        if quiet:
+            argv.append("-q")
+        argv.extend(["-T", str(scanner_timeout), "-p", str(endpoint.port),
+                     "-t", "ed25519", endpoint.host])
         output = runner(
-            [executable, "-T", str(scanner_timeout), "-p", str(endpoint.port),
-             "-t", "ed25519", endpoint.host],
+            argv,
             timeout_seconds=timeout_seconds, max_output_bytes=4096)
     except GPUProbeTransportError as exc:
         if str(exc) == "gpu_probe_timeout":

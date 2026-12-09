@@ -12,6 +12,7 @@ from runpod_experiments.gpu_probe import (
     GPUProbeTransportError, _run_bounded, pin_first_gpu_host_key, probe_gpu_runtime,
 )
 from runpod_experiments.provider import SSHRouteEndpoint
+from runpod_experiments.supervisor_process import _gpu_host_key_pinner
 
 
 FRAME = (
@@ -87,6 +88,30 @@ class GPUProbeTests(unittest.TestCase):
                     pin_first_gpu_host_key(self.endpoint, self.known_hosts,
                                            timeout_seconds=hard_limit, runner=unavailable)
                 self.assertEqual(self.known_hosts.read_bytes(), b"")
+
+    def test_explicit_quiet_scanner_uses_the_bound_binary_without_path_lookup(self):
+        self.known_hosts.write_bytes(b"")
+        scanner = self.root / "ssh-keyscan.exe"
+        scanner.write_bytes(b"synthetic executable placeholder")
+        kind = b"ssh-ed25519"
+        blob = len(kind).to_bytes(4, "big") + kind + (32).to_bytes(4, "big") + bytes(range(32))
+        line = b"gpu.example ssh-ed25519 " + base64.b64encode(blob) + b"\n"
+        captured = {}
+
+        def runner(argv, **kwargs):
+            captured.update(argv=argv, kwargs=kwargs)
+            return line
+
+        pinner = _gpu_host_key_pinner(scanner, quiet=True)
+        with patch("runpod_experiments.gpu_probe.shutil.which",
+                   side_effect=AssertionError("explicit scanner must not use PATH")):
+            digest = pinner(self.endpoint, self.known_hosts,
+                            timeout_seconds=2, runner=runner)
+        self.assertEqual(digest, hashlib.sha256(line).hexdigest())
+        self.assertEqual(captured["argv"], [str(scanner), "-q", "-T", "1", "-p", "22",
+                                             "-t", "ed25519", "gpu.example"])
+        self.assertEqual(captured["kwargs"], {"timeout_seconds": 2, "max_output_bytes": 4096})
+        self.assertEqual(self.known_hosts.read_bytes(), line)
 
     def test_probe_uses_fixed_read_only_command_and_strict_direct_host_key(self):
         captured = {}

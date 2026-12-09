@@ -58,11 +58,24 @@ class AttemptWorkload:
     setup_timeout_seconds: int = 900
     secret_environment_names: tuple[str, ...] = ()
     gpu_host_key_tofu: bool = False
+    gpu_host_key_scan_executable: Path | None = None
+    gpu_host_key_scan_quiet: bool = False
     reserve_cleanup_window: bool = False
 
     def __post_init__(self) -> None:
         if type(self.gpu_host_key_tofu) is not bool:
             raise ValueError("gpu_host_key_tofu must be a boolean")
+        if type(self.gpu_host_key_scan_quiet) is not bool:
+            raise ValueError("gpu_host_key_scan_quiet must be a boolean")
+        if self.gpu_host_key_scan_executable is not None:
+            if not self.gpu_host_key_tofu:
+                raise ValueError("custom GPU host-key scanner requires TOFU")
+            scanner = Path(self.gpu_host_key_scan_executable)
+            if not scanner.is_absolute():
+                raise ValueError("GPU host-key scanner path must be absolute")
+            object.__setattr__(self, "gpu_host_key_scan_executable", scanner)
+        elif self.gpu_host_key_scan_quiet:
+            raise ValueError("quiet GPU host-key scanning requires an explicit scanner")
         if type(self.reserve_cleanup_window) is not bool:
             raise ValueError("reserve_cleanup_window must be a boolean")
         for field in ("source_root", "key_file", "known_hosts", "artifact_directory"):
@@ -422,7 +435,10 @@ class SerialExecutionEngine:
     def _cleanup(self, attempt: dict, supervisor_directory: Path,
                  supervisor_process, collector_process, workload_process,
                  cleanup_timeout_seconds: int, *, gpu_ssh_key_file=None,
-                 gpu_known_hosts=None) -> CleanupStatus:
+                 gpu_known_hosts=None, gpu_host_key_tofu=False,
+                 gpu_host_key_scan_executable=None,
+                 gpu_host_key_scan_quiet=False,
+                 reserve_cleanup_window=False) -> CleanupStatus:
         attempt_id = attempt["attempt_id"]
         if workload_process is not None:
             try:
@@ -483,10 +499,19 @@ class SerialExecutionEngine:
                     return CleanupStatus.FAILED
                 try:
                     if gpu_ssh_key_file is not None:
+                        options = {
+                            "gpu_ssh_key_file": gpu_ssh_key_file,
+                            "gpu_known_hosts": gpu_known_hosts,
+                            "gpu_host_key_tofu": gpu_host_key_tofu,
+                            "reserve_cleanup_window": reserve_cleanup_window,
+                        }
+                        if gpu_host_key_scan_executable is not None:
+                            options["gpu_host_key_scan_executable"] = (
+                                gpu_host_key_scan_executable)
+                            options["gpu_host_key_scan_quiet"] = gpu_host_key_scan_quiet
                         supervisor_process = self.supervisor_launcher(
                             self.state_config, attempt_id, self.store.project_id,
-                            supervisor_directory, gpu_ssh_key_file=gpu_ssh_key_file,
-                            gpu_known_hosts=gpu_known_hosts)
+                            supervisor_directory, **options)
                     else:
                         supervisor_process = self.supervisor_launcher(
                             self.state_config, attempt_id, self.store.project_id,
@@ -578,6 +603,9 @@ class SerialExecutionEngine:
                                gpu_known_hosts=workload.known_hosts)
             if workload.gpu_host_key_tofu:
                 options["gpu_host_key_tofu"] = True
+            if workload.gpu_host_key_scan_executable is not None:
+                options["gpu_host_key_scan_executable"] = workload.gpu_host_key_scan_executable
+                options["gpu_host_key_scan_quiet"] = workload.gpu_host_key_scan_quiet
             if workload.reserve_cleanup_window:
                 options["reserve_cleanup_window"] = True
             supervisor_process = self.supervisor_launcher(
@@ -821,7 +849,13 @@ class SerialExecutionEngine:
                         attempt, supervisor_directory, supervisor_process,
                         collector_process, workload_process, cleanup_timeout_seconds,
                         gpu_ssh_key_file=workload.key_file if gpu_attempt else None,
-                        gpu_known_hosts=workload.known_hosts if gpu_attempt else None)
+                        gpu_known_hosts=workload.known_hosts if gpu_attempt else None,
+                        gpu_host_key_tofu=(workload.gpu_host_key_tofu if gpu_attempt else False),
+                        gpu_host_key_scan_executable=(
+                            workload.gpu_host_key_scan_executable if gpu_attempt else None),
+                        gpu_host_key_scan_quiet=(
+                            workload.gpu_host_key_scan_quiet if gpu_attempt else False),
+                        reserve_cleanup_window=workload.reserve_cleanup_window)
                 except Exception:
                     cleanup_status = CleanupStatus.FAILED
                 try:

@@ -74,6 +74,13 @@ host-key scanning, the strict SSH GPU probe, and GPU evidence validation. The
 scanner's own timeout leaves one second for it to exit before the hard local
 deadline when the remaining budget permits. It
 never stores raw SSH output or key material as diagnostic text.
+The internal serial workload can bind an explicit absolute scanner executable
+to the detached supervisor and request OpenSSH quiet mode when a reviewed
+client emits banner comments. Quiet mode is opt-in. Cleanup restarts preserve the
+attempt's TOFU, scanner and cleanup-window options. The default PATH lookup and
+behavior are unchanged. Consumers must bind the selected executable's identity
+in their source/config plan; client selection does not authenticate the first
+observed host key.
 
 If the exact bound Pod is observed missing or terminated before GPU
 attestation, and no local stop request or prior attestation event exists, the

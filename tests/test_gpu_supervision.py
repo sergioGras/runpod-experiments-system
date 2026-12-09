@@ -289,6 +289,8 @@ class GPUSupervisionTests(unittest.TestCase):
 
     def test_detached_launcher_passes_gpu_file_paths_without_reading_key_contents(self):
         captured = {}
+        scanner = self.root / "ssh-keyscan.exe"
+        scanner.write_bytes(b"synthetic executable placeholder")
 
         def popen(argv, **kwargs):
             captured.update(argv=argv, kwargs=kwargs)
@@ -299,16 +301,38 @@ class GPUSupervisionTests(unittest.TestCase):
             self.plan.project.project_id, self.supervisor_dir,
             gpu_ssh_key_file=self.key_file, gpu_known_hosts=self.known_hosts,
             gpu_host_key_tofu=True, reserve_cleanup_window=True,
+            gpu_host_key_scan_executable=scanner, gpu_host_key_scan_quiet=True,
             popen=popen)
         command = " ".join(captured["argv"])
         self.assertIn("--gpu-ssh-key-file", command)
         self.assertIn(os.fspath(self.key_file), command)
         self.assertIn("--gpu-known-hosts", command)
         self.assertIn("--gpu-host-key-tofu", command)
+        self.assertIn("--gpu-host-key-scan-executable", command)
+        self.assertIn(os.fspath(scanner), command)
+        self.assertIn("--gpu-host-key-scan-quiet", command)
         self.assertIn("--reserve-cleanup-window", command)
         self.assertIn(os.fspath(self.known_hosts), command)
         self.assertNotIn("synthetic-key-fixture", command)
         self.assertNotIn("ssh-ed25519 AAAA", command)
+
+    def test_detached_launcher_keeps_explicit_scanner_quiet_mode_opt_in(self):
+        captured = {}
+        scanner = self.root / "ssh-keyscan.exe"
+        scanner.write_bytes(b"synthetic executable placeholder")
+
+        def popen(argv, **kwargs):
+            captured.update(argv=argv, kwargs=kwargs)
+            return object()
+
+        launch_execution_store(
+            self.state_config, self.attempt.attempt_id,
+            self.plan.project.project_id, self.supervisor_dir,
+            gpu_ssh_key_file=self.key_file, gpu_known_hosts=self.known_hosts,
+            gpu_host_key_tofu=True, gpu_host_key_scan_executable=scanner,
+            gpu_host_key_scan_quiet=False, popen=popen)
+        self.assertIn("--gpu-host-key-scan-executable", captured["argv"])
+        self.assertNotIn("--gpu-host-key-scan-quiet", captured["argv"])
 
     def test_reserved_cleanup_window_stops_before_outer_deadline(self):
         monitor = self.make_monitor(self.valid_probe)
@@ -371,6 +395,8 @@ class GPUSupervisionTests(unittest.TestCase):
         known_hosts = case_root / "known_hosts"
         known_hosts.write_bytes(b"")
         artifact_directory = case_root / "artifacts"
+        scanner = case_root / "ssh-keyscan.exe"
+        scanner.write_bytes(b"synthetic executable placeholder")
         upload_started = []
         controller_errors = []
         supervisor_launches = []
@@ -383,8 +409,15 @@ class GPUSupervisionTests(unittest.TestCase):
             return sha256_bytes(path.read_bytes())
 
         def supervisor_launcher(_config, attempt_id, project_id, directory, *,
-                                gpu_ssh_key_file, gpu_known_hosts, gpu_host_key_tofu=False):
-            supervisor_launches.append((gpu_ssh_key_file, gpu_known_hosts))
+                                gpu_ssh_key_file, gpu_known_hosts, gpu_host_key_tofu=False,
+                                gpu_host_key_scan_executable=None,
+                                gpu_host_key_scan_quiet=False,
+                                reserve_cleanup_window=False):
+            supervisor_launches.append((gpu_ssh_key_file, gpu_known_hosts,
+                                        gpu_host_key_tofu,
+                                        gpu_host_key_scan_executable,
+                                        gpu_host_key_scan_quiet,
+                                        reserve_cleanup_window))
             launch_number = len(supervisor_launches)
             monitor = StoreCleanupMonitor(
                 provider, store, attempt_id, project_id, clock=lambda: self.now,
@@ -466,7 +499,8 @@ class GPUSupervisionTests(unittest.TestCase):
             clock=lambda: self.now, sleep=lambda duration: time.sleep(min(duration, 0.002)))
         workload = AttemptWorkload(
             source_root, key_file, known_hosts, "/work", "worker.py", (), 30,
-            ("result.json",), artifact_directory, gpu_host_key_tofu=True)
+            ("result.json",), artifact_directory, gpu_host_key_tofu=True,
+            gpu_host_key_scan_executable=scanner, gpu_host_key_scan_quiet=True)
         result = engine.run_attempt(
             plan, attempt.attempt_id, workload,
             local_public_key_path=key_file, cleanup_timeout_seconds=5)
@@ -474,7 +508,8 @@ class GPUSupervisionTests(unittest.TestCase):
                         f"attempt={store.get_attempt(attempt.attempt_id)}; "
                         f"controller_errors={controller_errors}")
         self.assertEqual(len(supervisor_launches), 2)
-        self.assertEqual(supervisor_launches[1], (key_file, known_hosts))
+        self.assertEqual(supervisor_launches[1],
+                         (key_file, known_hosts, True, scanner, True, False))
         self.assertEqual(result.pod_id, "pod-gpu-engine")
         stages = [event.stage for event in result.stage_events
                   if event.status is StageStatus.SUCCEEDED]

@@ -861,3 +861,44 @@ MIAP and Partition's active paths remain on their existing pins, and can
 adopt these changes during their own acceptance. Live CPU and GPU checks
 remain separate: the GPU path additionally requires an explicit GPU plan
 and its attempt-bound runtime attestation before workload transfer.
+
+The internal GPU workload/supervisor path now accepts a caller-bound absolute
+`ssh-keyscan` executable and an opt-in quiet-mode flag for clients that write
+banner comments to stdout. The default PATH lookup is unchanged. The detached
+supervisor receives the selected non-secret path as a bounded CLI option; it
+continues to validate the exact direct endpoint and accept only one matching
+Ed25519 line before strict SSH host-key verification. Cleanup restarts preserve
+the attempt's first-use pinning, scanner, quiet-mode and cleanup-window options.
+Consumers must include the executable hash and mode in their source/configuration
+binding. This is an additive internal capability, not a stable public API or
+evidence that any provider endpoint passes GPU attestation.
+
+#### 2026-12-09 scanner selection and restart validation
+
+The cleanup supervisor restart had dropped the caller's GPU TOFU/scanner
+configuration. The detached launcher also passed quiet mode whenever a scanner
+was explicit, even when the caller had not requested it. The serial engine now
+restores the full attempt policy on its one bounded cleanup restart, and quiet
+mode is emitted only when selected. Existing PATH callers keep their previous
+behavior.
+
+Validation on Python 3.12.10: 266 library tests passed with one expected
+Windows symlink-capability skip. Nine GPU-probe tests and 19 GPU-supervision
+tests passed. A built wheel (`runpod_experiments_system-0.2.0.dev0`, SHA-256
+`d94361a5ce04a47217ecf2986bdca9303859f073f0672aee359fe57e75819da7`) contained
+47 reviewed entries, all shared package code or distribution metadata. Its
+installed Python tree hash is
+`83705c85ac7a177720dfbf222b2cf2e0d4c8ff4f65ab185b2b561c033529b426`. Four
+tests against that isolated installed wheel passed, including explicit scanner
+argument/quiet-mode checks, the serial engine's full synthetic GPU attempt, and
+a real detached supervisor that remained live after its launcher parent exited.
+The CLI exposed the new bounded scanner options. No provider, credential, Pod,
+upload, or experiment data was used.
+
+Consumer disposition at this milestone: Partition's opt-in readiness candidate
+is pinned to `d59d9a8`; it needs the new exact package pin and consumer source
+binding before using Git for Windows scanner selection. Hybrid and MIAP remain
+pinned to `45bd662`; neither current integration calls first-use TOFU or the
+explicit-scanner option, so their active paths do not change. Revisit those pins
+if either consumer adopts first-use host-key scanning. The previous package
+remains the rollback pin; no active controller was migrated in place.
