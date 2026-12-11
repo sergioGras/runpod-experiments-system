@@ -18,7 +18,7 @@ from runpod_experiments.ssh import SSHFetcher
 from runpod_experiments.store_transport import resolve_store_ssh_context
 from runpod_experiments.transfer import (
     DEFAULT_TRANSFER_CHUNK_BYTES, DEFAULT_UPLOAD_TIMEOUT_SECONDS,
-    validate_chunk_bytes, validate_timeout_seconds,
+    validate_chunk_bytes, validate_upload_timeout_seconds,
 )
 
 
@@ -111,7 +111,7 @@ def upload_bundle(client, ledger, attempt_id, project_id, source_root, manifest,
                   timeout_seconds=DEFAULT_UPLOAD_TIMEOUT_SECONDS,
                   chunk_bytes=DEFAULT_TRANSFER_CHUNK_BYTES):
     """Upload a reviewed bundle within one timeout, including endpoint readiness."""
-    validate_timeout_seconds(timeout_seconds, "upload_timeout_seconds")
+    validate_upload_timeout_seconds(timeout_seconds)
     validate_chunk_bytes(chunk_bytes, "upload_chunk_bytes")
     if not callable(transfer_check):
         raise ValueError("Invalid transfer monitor")

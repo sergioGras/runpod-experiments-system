@@ -587,7 +587,7 @@ class StoreCreateControllerTests(unittest.TestCase):
                 "/tmp/nebula", max_file_bytes=2_100_000,
                 max_total_bytes=2_100_000, runner=upload_runner,
                 transfer_check=transfer_check, chunk_bytes=262_144,
-                timeout_seconds=1200)
+                timeout_seconds=7200)
 
         # Initialization and one data chunk ran; the failed health check prevented
         # another chunk and the final atomic publish command.
@@ -915,7 +915,7 @@ class StoreCreateControllerTests(unittest.TestCase):
         workload = AttemptWorkload(
             source_root, self.root / "id_ed25519", self.root / "known_hosts",
             "/tmp/nebula", "worker.py", (), 30, ("results.json",),
-            self.root / "serial-artifacts", upload_timeout_seconds=1200,
+            self.root / "serial-artifacts", upload_timeout_seconds=7200,
             upload_chunk_bytes=262_144, collection_timeout_seconds=600,
             collection_chunk_bytes=262_144, setup_script="setup.py",
             setup_arguments=("--verify-archive",),
@@ -965,7 +965,7 @@ class StoreCreateControllerTests(unittest.TestCase):
         self.assertEqual(collector_limits["max_file_bytes"], plan.transfers.max_file_bytes)
         self.assertEqual(collector_limits["max_total_bytes"], plan.transfers.max_total_bytes)
         self.assertEqual(collector_limits["per_file_limits"], {"results.json": 0})
-        self.assertEqual(upload_limits["timeout_seconds"], 1200)
+        self.assertEqual(upload_limits["timeout_seconds"], 7200)
         self.assertEqual(upload_limits["chunk_bytes"], 262_144)
         self.assertEqual(collector_limits["timeout_seconds"], 600)
         self.assertEqual(collector_limits["chunk_bytes"], 262_144)
@@ -982,7 +982,7 @@ class StoreCreateControllerTests(unittest.TestCase):
             remote_root="/work", script="worker.py", arguments=(),
             timeout_seconds=30, result_names=("result.json",),
             artifact_directory=root / "artifacts")
-        for field, value in (("upload_timeout_seconds", 3601),
+        for field, value in (("upload_timeout_seconds", 7201),
                              ("collection_timeout_seconds", 0),
                              ("upload_chunk_bytes", 1_000_001),
                              ("collection_chunk_bytes", True),

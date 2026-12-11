@@ -33,6 +33,7 @@ from runpod_experiments.upload import upload_bundle
 from runpod_experiments.transfer import (
     DEFAULT_COLLECTION_TIMEOUT_SECONDS, DEFAULT_TRANSFER_CHUNK_BYTES,
     DEFAULT_UPLOAD_TIMEOUT_SECONDS, validate_chunk_bytes,
+    validate_upload_timeout_seconds,
     validate_timeout_seconds,
 )
 
@@ -80,7 +81,7 @@ class AttemptWorkload:
             raise ValueError("arguments must be an immutable tuple of strings")
         if type(self.timeout_seconds) is not int or self.timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be a positive integer")
-        validate_timeout_seconds(self.upload_timeout_seconds, "upload_timeout_seconds")
+        validate_upload_timeout_seconds(self.upload_timeout_seconds)
         validate_chunk_bytes(self.upload_chunk_bytes, "upload_chunk_bytes")
         validate_timeout_seconds(self.collection_timeout_seconds,
                                  "collection_timeout_seconds")

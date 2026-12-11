@@ -6,9 +6,23 @@ from pathlib import Path
 
 from runpod_experiments.artifacts import ArtifactStore
 from runpod_experiments.budget import BudgetLedger
+from runpod_experiments.transfer import (
+    MAX_UPLOAD_TIMEOUT_SECONDS,
+    validate_timeout_seconds,
+    validate_upload_timeout_seconds,
+)
 
 
 class FoundationsTests(unittest.TestCase):
+    def test_upload_timeout_has_two_hour_bound_without_widening_collection(self):
+        self.assertEqual(validate_upload_timeout_seconds(7200), 7200)
+        self.assertEqual(
+            validate_upload_timeout_seconds(MAX_UPLOAD_TIMEOUT_SECONDS), 7200)
+        with self.assertRaisesRegex(ValueError, "1 to 7200"):
+            validate_upload_timeout_seconds(7201)
+        with self.assertRaisesRegex(ValueError, "1 to 3600"):
+            validate_timeout_seconds(3601, "collection_timeout_seconds")
+
     def test_accounting_survives_restart_and_deduplicates_attempt_costs(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "round.sqlite"
