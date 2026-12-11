@@ -528,6 +528,13 @@ resource was touched. M9 still needs consumer archive-contract, service-role,
 cleanup and CPU/GPU acceptance; this adapter contract alone does not qualify
 Partition for cutover.
 
+Upload bound extension (2026-12-11): bundle upload settings now have a separate
+7,200-second ceiling. Collection remains capped at 3,600 seconds per retrieval,
+and the attempt deadline, byte limits, supervision and stop behavior are
+unchanged. Existing callers with shorter upload windows are unaffected.
+Consumer pin decisions remain in each project's private integration record;
+projects using the current shorter windows do not need to upgrade.
+
 Pre-workload setup stage (2026-11-13): `AttemptWorkload` also supports an
 optional uploaded Python setup script with immutable arguments and a finite
 timeout. The engine verifies that script is in the reviewed upload manifest,
