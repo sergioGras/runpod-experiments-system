@@ -741,6 +741,7 @@ class StoreCreateControllerTests(unittest.TestCase):
                                         stop_supervisor_on_controller_exit=False):
         collector_limits = {}
         supervisor_calls = []
+        supervisor_processes = []
         self.store.cancel_uncreated(self.attempt["attempt_id"])
         worker = b"synthetic serial worker"
         setup = b"synthetic reviewed setup script"
@@ -821,7 +822,10 @@ class StoreCreateControllerTests(unittest.TestCase):
                         self.returncode = 0
                     return self.returncode
 
-            return FakeSupervisor()
+            process = FakeSupervisor()
+            process.stdin = io.BytesIO()
+            supervisor_processes.append(process)
+            return process
 
         class Collector:
             def poll(self):
@@ -940,6 +944,7 @@ class StoreCreateControllerTests(unittest.TestCase):
         self.assertEqual(supervisor_calls, [
             {"stop_on_controller_exit": True}
             if stop_supervisor_on_controller_exit else {}])
+        self.assertTrue(supervisor_processes[0].stdin.closed)
         if secret_required:
             return result, delivered_secrets, [workload.secret_environment_names], plan
         if workload_failure == "poll":

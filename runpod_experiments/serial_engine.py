@@ -436,6 +436,20 @@ class SerialExecutionEngine:
                  cleanup_timeout_seconds: int, *, gpu_ssh_key_file=None,
                  gpu_known_hosts=None) -> CleanupStatus:
         attempt_id = attempt["attempt_id"]
+
+        def close_control_pipe(process):
+            control_pipe = getattr(process, "stdin", None)
+            close = getattr(control_pipe, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except (OSError, ValueError):
+                    pass
+
+        def finish(status):
+            close_control_pipe(supervisor_process)
+            return status
+
         if workload_process is not None:
             try:
                 workload_running = workload_process.poll() is None
@@ -468,50 +482,56 @@ class SerialExecutionEngine:
                 self.store.request_stop(attempt_id)
             current = self.store.get_attempt(attempt_id)
             if current["state"] in ("terminated", "cancelled"):
-                return CleanupStatus.CONFIRMED if current["state"] == "terminated" else CleanupStatus.NOT_REQUIRED
+                return finish(CleanupStatus.CONFIRMED if current["state"] == "terminated"
+                              else CleanupStatus.NOT_REQUIRED)
         except Exception:
             current = self.store.get_attempt(attempt_id)
 
         try:
             (supervisor_directory / "stop.request").touch(exist_ok=True)
         except OSError:
-            return CleanupStatus.FAILED
+            return finish(CleanupStatus.FAILED)
 
         deadline = self.monotonic() + cleanup_timeout_seconds
         restarts = 0
         while self.monotonic() < deadline:
             current = self.store.get_attempt(attempt_id)
             if current["state"] in ("terminated", "cancelled"):
-                return CleanupStatus.CONFIRMED if current["state"] == "terminated" else CleanupStatus.NOT_REQUIRED
+                return finish(CleanupStatus.CONFIRMED if current["state"] == "terminated"
+                              else CleanupStatus.NOT_REQUIRED)
             if supervisor_process is None or supervisor_process.poll() is not None:
+                close_control_pipe(supervisor_process)
                 # The poll may itself have completed the final absence check and
                 # persisted termination. Re-read lifecycle state before deciding
                 # that an exited supervisor needs a restart.
                 current = self.store.get_attempt(attempt_id)
                 if current["state"] in ("terminated", "cancelled"):
-                    return (CleanupStatus.CONFIRMED if current["state"] == "terminated"
-                            else CleanupStatus.NOT_REQUIRED)
+                    return finish(CleanupStatus.CONFIRMED if current["state"] == "terminated"
+                                  else CleanupStatus.NOT_REQUIRED)
                 if restarts >= 1:
-                    return CleanupStatus.FAILED
+                    return finish(CleanupStatus.FAILED)
                 try:
+                    supervisor_options = (
+                        {"stop_on_controller_exit": True}
+                        if self.stop_supervisor_on_controller_exit else {})
                     if gpu_ssh_key_file is not None:
                         supervisor_process = self.supervisor_launcher(
                             self.state_config, attempt_id, self.store.project_id,
                             supervisor_directory, gpu_ssh_key_file=gpu_ssh_key_file,
-                            gpu_known_hosts=gpu_known_hosts)
+                            **supervisor_options, gpu_known_hosts=gpu_known_hosts)
                     else:
                         supervisor_process = self.supervisor_launcher(
                             self.state_config, attempt_id, self.store.project_id,
-                            supervisor_directory)
+                            supervisor_directory, **supervisor_options)
                     restarts += 1
                 except Exception:
-                    return CleanupStatus.FAILED
+                    return finish(CleanupStatus.FAILED)
             try:
                 (supervisor_directory / "stop.request").touch(exist_ok=True)
             except OSError:
-                return CleanupStatus.FAILED
+                return finish(CleanupStatus.FAILED)
             self.sleep(min(0.25, max(0, deadline - self.monotonic())))
-        return CleanupStatus.PENDING
+        return finish(CleanupStatus.PENDING)
 
     def run_attempt(self, plan: ExecutionPlan, attempt_id: str, workload: AttemptWorkload, *,
                     local_public_key_path: str | Path,
