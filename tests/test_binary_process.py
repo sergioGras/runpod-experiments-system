@@ -10,6 +10,22 @@ from runpod_experiments.telemetry import StageJournal
 
 
 class BinaryProcessTests(unittest.TestCase):
+    def test_normal_exit_closes_pipes_after_preserving_buffered_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pipe = BinaryProcess.spawn(
+                [sys.executable, "-c",
+                 "import sys; sys.stdout.buffer.write(b'complete'); sys.stdout.flush()"],
+                Path(directory)/"log", lifetime_seconds=10)
+            try:
+                self.assertEqual(pipe.receive(8, timeout=2), b"complete")
+                self.assertEqual(pipe.wait(timeout=2), 0)
+                pipe._reader.join(timeout=2)
+                self.assertFalse(pipe._reader.is_alive())
+                self.assertTrue(pipe.process.stdin.closed)
+                self.assertTrue(pipe.process.stdout.closed)
+            finally:
+                pipe.terminate()
+
     def test_unread_input_times_out_and_kills_child(self):
         with tempfile.TemporaryDirectory() as directory:
             pipe = BinaryProcess.spawn([sys.executable, "-c", "import time; time.sleep(30)"],

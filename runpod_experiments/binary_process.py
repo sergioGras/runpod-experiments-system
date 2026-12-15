@@ -78,6 +78,12 @@ class BinaryProcess:
         except BaseException as error:
             self._reader_error = error
         finally:
+            stdout = getattr(self.process, "stdout", None)
+            if stdout is not None and not getattr(stdout, "closed", False):
+                try:
+                    stdout.close()
+                except (OSError, ValueError):
+                    pass
             while not self._closed.is_set():
                 try:
                     self._queue.put(None, timeout=0.1)
@@ -107,6 +113,8 @@ class BinaryProcess:
                 errors.append(error)
             finally:
                 self._sending.release()
+                if self.process.poll() is not None:
+                    self.close_stdin()
                 done.set()
         self._writer = threading.Thread(target=write, daemon=True, name="runpod-binary-writer")
         self._writer.start()
@@ -149,6 +157,8 @@ class BinaryProcess:
 
     def _release_exit_resources(self) -> None:
         self._timer.cancel()
+        if self._writer is None or not self._writer.is_alive():
+            self.close_stdin()
         if self._stderr is not None:
             self._stderr.close()
 
