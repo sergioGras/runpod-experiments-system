@@ -457,14 +457,35 @@ class StoreCleanupMonitor:
         if attempt["state"] not in ("active", "stopping", "reconciliation_required") or not attempt["pod_id"]:
             return "unresolved"
 
-        try:
-            inventory, candidates = self._list_attempt_candidates(attempt["pod_name"])
-        except Exception:
-            self._reset_absence()
-            raise
-        if candidates and candidates[0].pod_id != attempt["pod_id"]:
-            raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
-                                 "attempt_identity_mismatch")
+        # A stopping attempt already has a durable, exact Pod identity. The
+        # guarded delete re-reads that Pod and validates its project/name scope;
+        # inventory is needed only if detail says the Pod may be absent, when
+        # it supplies independent absence evidence.
+        if attempt["state"] == "stopping":
+            try:
+                outcome = request_delete_for_store_attempt(
+                    self.client, self.store, self.attempt_id, self.project_id)
+            except ExecutionError as error:
+                if error.code != "attempt_pod_missing":
+                    raise
+                detail_status = "detail_missing"
+            else:
+                if outcome == "delete_requested":
+                    self._reset_absence()
+                    return outcome
+                if outcome != "already_terminated":
+                    return outcome
+                detail_status = "detail_terminated"
+            try:
+                inventory, candidates = self._list_attempt_candidates(attempt["pod_name"])
+            except Exception:
+                self._reset_absence()
+                raise
+            if candidates:
+                self._reset_absence()
+                return "inventory_not_reconciled"
+            return self._record_absence(attempt, inventory, detail_status)
+
         try:
             detail = self._read_attempt_detail(
                 attempt["pod_id"], attempt["pod_name"])
@@ -477,27 +498,27 @@ class StoreCleanupMonitor:
             self._reset_absence()
             raise
 
-        if detail is None:
+        # Once the attempt has a bound Pod ID, a healthy poll needs only the
+        # exact, scope-checked detail request. Scanning every account inventory
+        # page on every poll lets API latency exceed the independent
+        # supervisor-heartbeat window. Keep full inventory for ambiguous
+        # missing/terminated detail and cleanup confirmation.
+        if detail is None or detail.status == "TERMINATED":
+            try:
+                inventory, candidates = self._list_attempt_candidates(attempt["pod_name"])
+            except Exception:
+                self._reset_absence()
+                raise
             if candidates:
                 self._reset_absence()
                 return "inventory_not_reconciled"
             if attempt["state"] == "active":
-                self.store.require_reconciliation(self.attempt_id, "pod_missing")
+                reason = "pod_missing" if detail is None else "pod_terminated"
+                self.store.require_reconciliation(self.attempt_id, reason)
                 attempt = self.store.get_attempt(self.attempt_id)
-            return self._record_absence(attempt, inventory, "detail_missing")
+            detail_status = "detail_missing" if detail is None else "detail_terminated"
+            return self._record_absence(attempt, inventory, detail_status)
 
-        if detail.status == "TERMINATED":
-            if candidates:
-                self._reset_absence()
-                return "inventory_not_reconciled"
-            if attempt["state"] == "active":
-                self.store.require_reconciliation(self.attempt_id, "pod_terminated")
-                attempt = self.store.get_attempt(self.attempt_id)
-            return self._record_absence(attempt, inventory, "detail_terminated")
-
-        if not candidates or candidates[0].status == "TERMINATED":
-            self._reset_absence()
-            return "inventory_not_reconciled"
         if detail.resource_violation is not None:
             self.stopping = True
             self.stop_reason = detail.resource_violation

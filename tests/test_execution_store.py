@@ -625,8 +625,10 @@ def build_client(*, store, attempt_id, purpose):
                 self.inventory = []
                 self.details = {}
                 self.delete_calls = []
+                self.inventory_calls = 0
 
             def pods(self):
+                self.inventory_calls += 1
                 return [dict(item) for item in self.inventory]
 
             def pod(self, pod_id):
@@ -654,7 +656,12 @@ def build_client(*, store, attempt_id, purpose):
 
         self.assertEqual(monitor.observe(), "active")
         self.assertEqual(self.store.get_attempt(attempt.attempt_id)["pod_id"], "pod-1")
+        # A bound live attempt uses its exact, scope-checked Pod detail on
+        # routine polls; full inventory remains for create/absence reconciliation.
+        self.assertEqual(monitor.observe(), "active")
+        self.assertEqual(provider.inventory_calls, 1)
         self.assertEqual(monitor.observe(stop=True), "delete_requested")
+        self.assertEqual(provider.inventory_calls, 1)
         self.assertEqual(provider.delete_calls, ["pod-1"])
         self.assertEqual(self.store.get_attempt(attempt.attempt_id)["state"], "stopping")
 

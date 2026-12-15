@@ -493,3 +493,23 @@ and no active integration cutover is authorized by these tests. Proxy and
 interactive secret delivery remain unqualified. Contract v3 and store schema
 v5 do not have a general upgrade path; the explicit serial-store schema-v4
 migration remains available under its reconciliation preconditions.
+
+### Exact-Pod polling for bound cleanup attempts — 2026-12-15
+
+The store-backed cleanup monitor now polls the exact, scope-checked Pod detail
+for a bound live attempt. It retains full project inventory for unbound-create
+reconciliation and for missing/terminated-Pod absence confirmation. This avoids
+repeating account-wide pagination during healthy work while preserving the
+independent inventory evidence used to confirm cleanup. Public APIs and stored
+schemas are unchanged. The remaining absence-confirmation inventory scan is
+still bounded by page/item counts, not by an aggregate wall-clock deadline, so
+large or slow inventories can delay final reconciliation.
+
+Synthetic evidence: all 273 shared tests pass with one platform-capability skip;
+the focused cleanup-monitor cases pass. No provider contact occurred during
+this library validation; no consumer source, state or pin was changed.
+
+Consumer disposition: the Hybrid, Partition and MIAP adapters use the unchanged
+shared API; each requires an exact package pin and its own consumer conformance
+gate before adopting this behavior. Their source bindings, states and active
+controllers remain unchanged by this library change.

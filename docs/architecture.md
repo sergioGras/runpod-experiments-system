@@ -203,10 +203,13 @@ location, storage, mounts and ports against the admitted plan.
 A separately qualified supervisor starts before create. It verifies plan identity,
 freshness, real interpreter/PID and loaded package digest. Stop is latched across
 process restarts and telemetry failures; provider absence requires reconciled
-detail and inventory evidence. A detached-process flag, heartbeat or keep-awake
-request is not proof of survival through the controlling tool's exit or host
-power loss. Record provider-side expiry support and whether it was actually
-configured.
+detail and inventory evidence. For an attempt with a bound Pod ID, routine live
+polls read the exact scope-checked Pod detail. Full project inventory remains
+part of unbound-create reconciliation and missing/terminated-Pod confirmation;
+it is not repeated on every healthy poll. A detached-process flag, heartbeat or
+keep-awake request is not proof of survival through the controlling tool's exit
+or host power loss. Record provider-side expiry support and whether it was
+actually configured.
 
 Use bounded direct SSH first, with a qualified proxy transport for required
 consumers. Unify small bundles, streaming files and archives under manifests with
