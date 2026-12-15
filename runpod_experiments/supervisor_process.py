@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import ctypes
+import threading
 from pathlib import Path
 
 from runpod_experiments.attempts import AttemptLedger
@@ -22,12 +23,13 @@ from runpod_experiments.supervision import (
 )
 
 
-def _launch(argv, directory, *, popen):
+def _launch(argv, directory, *, popen, stop_on_controller_exit=False):
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0
     with (directory / "supervisor-process.log").open("a", encoding="utf-8") as log:
-        return popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+        return popen(argv, stdin=subprocess.PIPE if stop_on_controller_exit else subprocess.DEVNULL,
+                     stdout=log, stderr=log,
                      creationflags=flags, start_new_session=os.name != "nt", close_fds=True)
 
 
@@ -59,10 +61,13 @@ def launch(ledger_path, attempt_id, project_id, directory, deadline_epoch, polic
 
 def launch_execution_store(state_config, attempt_id, project_id, directory, *,
                            gpu_ssh_key_file=None, gpu_known_hosts=None,
+                           stop_on_controller_exit=False,
                            popen=subprocess.Popen):
-    """Launch a supervisor for an existing, hash-verified execution-store attempt."""
+    """Launch a store supervisor, optionally stopping when its stdin writer closes."""
     if (gpu_ssh_key_file is None) != (gpu_known_hosts is None):
         raise ValueError("GPU probe key and known-hosts paths must be supplied together")
+    if type(stop_on_controller_exit) is not bool:
+        raise TypeError("stop_on_controller_exit must be a bool")
     if not isinstance(state_config, StateStoreConfig):
         raise TypeError("state_config must be a StateStoreConfig")
     path = state_config.database_path(project_id)
@@ -94,8 +99,27 @@ def launch_execution_store(state_config, attempt_id, project_id, directory, *,
     if gpu_ssh_key_file is not None:
         arguments.extend(["--gpu-ssh-key-file", os.path.abspath(os.fspath(gpu_ssh_key_file)),
                           "--gpu-known-hosts", os.path.abspath(os.fspath(gpu_known_hosts))])
+    if stop_on_controller_exit:
+        arguments.append("--stop-on-controller-exit")
     return _launch(_bootstrap_argv(
-        arguments, policy.provider_factory_module_roots), directory, popen=popen)
+        arguments, policy.provider_factory_module_roots), directory, popen=popen,
+        stop_on_controller_exit=stop_on_controller_exit)
+
+
+def _watch_controller_pipe(stream):
+    """Return a predicate set by EOF (or unexpected input) on the controller pipe."""
+    stopped = threading.Event()
+
+    def wait_for_controller():
+        try:
+            stream.read(1)
+        except OSError:
+            pass
+        finally:
+            stopped.set()
+
+    threading.Thread(target=wait_for_controller, daemon=True).start()
+    return stopped.is_set
 
 
 def main():
@@ -110,12 +134,15 @@ def main():
     parser.add_argument("--controller-host")
     parser.add_argument("--gpu-ssh-key-file")
     parser.add_argument("--gpu-known-hosts")
+    parser.add_argument("--stop-on-controller-exit", action="store_true")
     args = parser.parse_args()
     if (args.gpu_ssh_key_file is None) != (args.gpu_known_hosts is None):
         parser.error("GPU probe requires both --gpu-ssh-key-file and --gpu-known-hosts")
     if (args.ledger is None) == (args.store_root is None):
         parser.error("select exactly one of --ledger or --store-root")
     if args.ledger is not None:
+        if args.stop_on_controller_exit:
+            parser.error("controller pipe supervision requires --store-root")
         if args.gpu_ssh_key_file is not None:
             parser.error("GPU probe credentials are only valid in --store-root mode")
         if args.policy is None or args.controller_host is not None:
@@ -173,7 +200,14 @@ def main():
             client = (RunPodClient.from_config() if args.store_root is None else
                       provider_client_for_attempt(store, args.attempt, "supervisor"))
             monitor = monitor_factory(client)
-            run_supervisor(monitor, args.directory, args.deadline)
+            if args.stop_on_controller_exit:
+                # Unbuffered duplicate avoids holding the interpreter's stdin
+                # buffer lock if the supervisor completes while still waiting.
+                pipe = os.fdopen(os.dup(sys.stdin.fileno()), "rb", buffering=0)
+                run_supervisor(monitor, args.directory, args.deadline,
+                               controller_exited=_watch_controller_pipe(pipe))
+            else:
+                run_supervisor(monitor, args.directory, args.deadline)
     finally:
         if os.name == "nt":
             ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)

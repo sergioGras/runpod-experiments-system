@@ -71,6 +71,20 @@ checks live identity, region, CPU shape, image digest, disk, mount state and
 hourly rate, and only deletes through the store-backed ownership guard. It checks
 GPU identity/count, vCPU and host system RAM minima, and the CUDA floor. Per-card
 VRAM requires supervisor-bound SSH runtime evidence before GPU workload access.
+Callers can opt into `stop_on_controller_exit=True` when launching a store
+supervisor. It uses a private pipe whose writer is held by the controller.
+When the writer closes, the supervisor latches `controller_exited` on its next
+poll and follows the existing guarded cleanup path. Keep the returned process
+handle and its stdin open for the duration of the attempt. Existing callers
+retain deadline/stop-file behavior unless they opt in. Consumers can adopt the
+option without a store migration.
+
+On Windows, detaching from the console does not necessarily detach from a
+Windows Job. Start long-lived controllers through an operator-managed launch
+context that survives tool shutdown. Qualify it with a synthetic controller
+exit and the actual installed package. The pipe cannot help if the operating
+system kills both processes or the host goes offline.
+
 The detached supervisor persists its original monotonic deadline and boot
 identity, holds a per-attempt OS lock, and latches cleanup after a detected reboot
 or backward wall-clock movement. Boot identity currently supports Linux and

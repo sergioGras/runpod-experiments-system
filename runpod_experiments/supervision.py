@@ -541,7 +541,8 @@ def _replace_supervisor_state(temporary: Path, destination: Path, sleep) -> None
 
 def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_limit=3,
                    clock=time.time, monotonic=time.monotonic, sleep=time.sleep,
-                   max_polls=None, boot_identity_provider=current_boot_identity):
+                   max_polls=None, boot_identity_provider=current_boot_identity,
+                   controller_exited=None):
     """Persist heartbeats and keep attempting cleanup after a stop or errors.
 
     Caller must start and qualify this loop in a separate process before any
@@ -651,6 +652,9 @@ def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_lim
         elif now >= deadline_epoch or monotonic_now >= monotonic_deadline:
             state["stopping"] = True
             state.setdefault("stop_reason", "supervisor_deadline")
+        if controller_exited is not None and controller_exited():
+            state["stopping"] = True
+            state.setdefault("stop_reason", "controller_exited")
         if stop_path.exists():
             state["stopping"] = True
             state.setdefault("stop_reason", "stop_file_requested")

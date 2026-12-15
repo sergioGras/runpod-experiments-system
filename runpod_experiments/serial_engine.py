@@ -182,6 +182,7 @@ class SerialExecutionEngine:
                  uploader: Callable = upload_bundle,
                  process_launcher: Callable = start_python,
                  interactive_process_factory: Callable = SSHInteractiveProcess,
+                 stop_supervisor_on_controller_exit: bool = False,
                  clock=time.time, monotonic=time.monotonic, sleep=time.sleep):
         if not isinstance(store, ExecutionStore) or not isinstance(state_config, StateStoreConfig):
             raise TypeError("store and state_config must be configured shared-library objects")
@@ -194,6 +195,9 @@ class SerialExecutionEngine:
         self.create_controller_factory = create_controller_factory
         self.uploader, self.process_launcher = uploader, process_launcher
         self.interactive_process_factory = interactive_process_factory
+        if type(stop_supervisor_on_controller_exit) is not bool:
+            raise TypeError("stop_supervisor_on_controller_exit must be a bool")
+        self.stop_supervisor_on_controller_exit = stop_supervisor_on_controller_exit
         self.clock, self.monotonic, self.sleep = clock, monotonic, sleep
 
     def _validate_workload(self, plan: ExecutionPlan, attempt: dict,
@@ -576,15 +580,20 @@ class SerialExecutionEngine:
                 current_stage = None
 
         try:
+            supervisor_options = (
+                {"stop_on_controller_exit": True}
+                if self.stop_supervisor_on_controller_exit else {})
             start("supervisor")
             if gpu_attempt:
                 supervisor_process = self.supervisor_launcher(
                     self.state_config, attempt_id, project, supervisor_directory,
                     gpu_ssh_key_file=workload.key_file,
+                    **supervisor_options,
                     gpu_known_hosts=workload.known_hosts)
             else:
                 supervisor_process = self.supervisor_launcher(
-                    self.state_config, attempt_id, project, supervisor_directory)
+                    self.state_config, attempt_id, project, supervisor_directory,
+                    **supervisor_options)
             if (not callable(getattr(supervisor_process, "poll", None)) or
                     type(getattr(supervisor_process, "pid", None)) is not int or
                     supervisor_process.pid <= 0):
