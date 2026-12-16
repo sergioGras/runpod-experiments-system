@@ -35,3 +35,8 @@ updating the immutable pin, verifying the installed revision and running the
 consumer's synthetic conformance checks before launching new work. Keep
 existing attempts with their original runtime and plan. The consumer owns its
 approval, disclosure boundary, scientific checks and billing reconciliation.
+
+An approved aggregate cap is not a wallet-balance prerequisite: consumers do
+not need to query or require account funds equal to the cap before launch. A
+provider funding rejection is an operational outcome. The consumer must still
+enforce its own approved aggregate cap and bounded cleanup policy.
