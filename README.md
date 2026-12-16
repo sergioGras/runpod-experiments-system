@@ -40,6 +40,7 @@ engineering evidence, not a released or consumer-adopted capability.
 
 Detailed design and development documents:
 
+- [Consumer interface and upgrade guide](docs/consumer-interface.md)
 - [Architecture and principles](docs/architecture.md)
 - [Implementation milestones and consumer migrations](docs/implementation-plan.md)
 - [Current evidence audit and ordered remaining work](docs/status-and-remaining-plan-20261113.md)

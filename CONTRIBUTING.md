@@ -30,15 +30,18 @@ adapter and explain why it cannot be expressed through existing capabilities.
 3. Implement the fix in an isolated branch/worktree with meaningful regression
    coverage. Keep imports/ordinary tests free of live-provider access, including
    subprocesses. Run relevant existing contracts and broader tests when warranted.
-4. Record public API/schema/capability impact, upgrade requirements and remaining
-   limits. Update examples/docs and release notes for user-visible behavior.
+4. Update the [consumer interface](docs/consumer-interface.md) for user-visible
+   behavior. State any API, schema or pin changes consumers need. Keep routine
+   change history in Git.
 5. Build/test the exact candidate artifact when packaging or process loading is
    affected. A detached supervisor must load the same reviewed package as its plan.
-6. Run affected consumer conformance checks and record a disposition for all three
-   consumers: upgrade required, unaffected with reason, or not yet integrated.
-7. Prepare a reviewed version/artifact and update applicable consumer pins, source
-   bindings, instructions and validation evidence. Reconcile state at cutover;
-   never silently replace the package under an active controller.
+6. Commit the validated fix with explicit paths. Fetch and inspect the upstream,
+   review the outgoing content, and push to the authorized origin. Standing
+   owner approval covers ordinary pushes of reviewed generic fixes, synthetic
+   tests and interface documentation to the existing public origin.
+7. Record the published revision and compatibility requirements. Each consumer
+   adopts it through its own conformance checks, pin and source binding.
+   Reconcile state at cutover and keep active controllers on their original pin.
 
 A provider incident can require immediate exact-run cleanup through the current
 guarded controller. That operational response does not require swapping libraries
