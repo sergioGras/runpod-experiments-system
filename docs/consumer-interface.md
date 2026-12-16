@@ -19,7 +19,10 @@ checks live identity and resource policy through that detail response. Inventory
 is still used to reconcile an unbound create and to confirm absence when the
 exact Pod is missing or terminated. A heartbeat timeout means the controller
 lost timely supervision. Use the stage events and exact cleanup state to
-classify the interruption.
+classify the interruption. The latest supervisor state also records the most
+recent monitor error type and, when available, its sanitized last_error_code.
+It does not store raw exception text; the error code is diagnostic evidence,
+while the durable stage event and cleanup record remain authoritative.
 
 Set `stop_supervisor_on_controller_exit=True` on the serial engine to request
 guarded cleanup if its controller exits. Direct callers of

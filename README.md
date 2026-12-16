@@ -175,6 +175,13 @@ Install the package into an isolated Python 3.11+ environment with `python -m pi
 
 Before paid execution the system still needs account-wide coordination, qualification of the independent supervisor and collector, independent review of the runner and its trust boundary, and integration with each project's own approval policy. The CPU path rechecks a current catalog quote but storage and other cost estimates can differ from billing. The legacy M2 controller supports one active instance; the internal v5 store can admit at most two cooperating resources on its configured host, but does not coordinate another host or uncooperative account users. The package suite uses local subprocesses and provider test doubles; consuming projects maintain their own live qualification evidence. The Windows supervisor requests prevention of automatic idle sleep; explicit sleep, power loss or process failure can still interrupt it.
 
+## Supervisor error evidence
+
+The supervisor preserves the most recent sanitized ExecutionError code as
+last_error_code alongside last_error_type. It never persists exception text.
+This adds diagnostic detail without changing heartbeat decisions or the
+execution-store schema.
+
 ## Finite interactive I/O and stage evidence
 
 `binary_process.BinaryProcess` provides finite-lifetime local binary subprocess pipes with bounded output queues and timed sends/receives. A stalled send terminates its process instead of waiting indefinitely for stdin to drain. Shutdown cancels queue backpressure so an unread full output queue cannot strand the reader thread. The lifetime timer kills the child even while native work blocks; this bounds that child process only, not arbitrary descendants or provider billing.
