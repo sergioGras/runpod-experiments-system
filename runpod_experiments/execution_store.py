@@ -141,28 +141,38 @@ def _source_corrected_transfer_sha256(plan_or_payload: ExecutionPlan | dict[str,
     return sha256_bytes(canonical_json_bytes(payload))
 
 
-def _source_corrected_failure_stages(events: tuple[StageEvent, ...]) -> bool:
+def _source_corrected_failure_category(
+    events: tuple[StageEvent, ...],
+) -> FailureCategory | None:
     uploads = [event for event in events if event.stage == "upload"]
     workloads = [event for event in events if event.stage == "workload"]
     cleanups = [event for event in events if event.stage == "cleanup"]
     relevant = (*uploads, *workloads, *cleanups)
     if ([(event.status, event.error_code) for event in uploads] != [
             (StageStatus.STARTED, None), (StageStatus.SUCCEEDED, None)] or
-            [(event.status, event.error_code) for event in workloads] != [
-                (StageStatus.STARTED, None), (StageStatus.FAILED, "workload_exit_nonzero")] or
-            workloads[-1].failure_category is not FailureCategory.WORKLOAD_FAILURE or
+            len(workloads) != 2 or
+            workloads[0].status is not StageStatus.STARTED or
+            workloads[0].error_code is not None or
+            workloads[1].status is not StageStatus.FAILED or
             [(event.status, event.error_code) for event in cleanups] != [
                 (StageStatus.STARTED, None), (StageStatus.SUCCEEDED, None)] or
             [event.sequence for event in relevant] != sorted(
                 event.sequence for event in relevant) or
             len({event.sequence for event in relevant}) != len(relevant)):
-        return False
+        return None
     if any(event.stage in {"setup", "collection"} and
            event.status is StageStatus.FAILED for event in events):
-        return False
-    return True
-
-
+        return None
+    failure = (workloads[1].failure_category, workloads[1].error_code)
+    allowed = {
+        (FailureCategory.WORKLOAD_FAILURE, "workload_exit_nonzero"),
+        # A transient supervisor-state read can fail the workload stage after
+        # the worker starts. Consumers must still provide their reviewed
+        # no-result/source-correction evidence, and this store requires a
+        # complete upload and confirmed cleanup lifecycle.
+        (FailureCategory.RECONCILIATION_REQUIRED, "supervisor_state_unavailable"),
+    }
+    return failure[0] if failure in allowed else None
 def _project_policy_from_payload(value: Any) -> ProjectPolicy:
     """Parse current and pre-provider-factory project policy payloads."""
     if (not isinstance(value, dict) or set(value) not in (
@@ -901,6 +911,7 @@ class ExecutionStore:
             except (ContractError, TypeError, ValueError):
                 raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
                                      "retry_stage_evidence_malformed") from None
+            source_failure_category = _source_corrected_failure_category(stage_events)
             prior_plan_row = db.execute("""SELECT p.document FROM execution_attempts a
                 JOIN execution_plans p ON p.plan_sha256=a.plan_sha256
                 WHERE a.attempt_id=? AND a.project_id=?""",
@@ -920,7 +931,8 @@ class ExecutionStore:
                 proof.get("attempt_number") == prior["attempt_number"] and
                 proof.get("attempt_sha256") == prior["attempt_sha256"] and
                 proof.get("error_code") == "source_corrected_workload_failure" and
-                proof.get("failure_category") == FailureCategory.WORKLOAD_FAILURE.value and
+                source_failure_category is not None and
+                proof.get("failure_category") == source_failure_category.value and
                 proof.get("prior_source_sha256") == prior_source and
                 proof.get("retry_source_sha256") == plan.source_sha256 and
                 prior_source != plan.source_sha256 and
@@ -932,8 +944,7 @@ class ExecutionStore:
                 _source_corrected_transfer_sha256(plan) and
                 proof.get("retry_policy_sha256") == _source_corrected_retry_binding(plan) and
                 isinstance(proof.get("evidence_sha256"), str) and
-                re.fullmatch(r"[0-9a-f]{64}", proof["evidence_sha256"]) is not None and
-                _source_corrected_failure_stages(stage_events))
+                re.fullmatch(r"[0-9a-f]{64}", proof["evidence_sha256"]) is not None)
         if not valid:
             raise ExecutionError(
                 FailureCategory.CONFIGURATION,
@@ -1559,7 +1570,8 @@ class ExecutionStore:
                                  "source_corrected_retry_proof_invalid")
         self.verify_attempt_lifecycle_projection(attempt_id)
         stage_events = self.get_stage_events(attempt_id)
-        if not _source_corrected_failure_stages(stage_events):
+        failure_category = _source_corrected_failure_category(stage_events)
+        if failure_category is None:
             raise ExecutionError(FailureCategory.CONFIGURATION,
                                  "source_corrected_retry_workload_not_eligible")
         scope_bytes = encode_document("approval_scope", plan.approval)
@@ -1606,7 +1618,7 @@ class ExecutionStore:
                 "attempt_sha256": row["attempt_sha256"],
                 "error_code": "source_corrected_workload_failure",
                 "evidence_sha256": evidence_sha256,
-                "failure_category": FailureCategory.WORKLOAD_FAILURE.value,
+                "failure_category": failure_category.value,
                 "prior_source_sha256": prior_source,
                 "retry_source_sha256": plan.source_sha256,
                 "prior_transfer_manifest_sha256":
