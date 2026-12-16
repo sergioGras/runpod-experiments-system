@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import subprocess
 import time
 from typing import Callable, Mapping
@@ -323,13 +324,29 @@ class SerialExecutionEngine:
 
     @staticmethod
     def _read_state(path: Path) -> dict:
-        try:
-            if path.is_symlink() or not path.is_file() or path.stat().st_size > 65_536:
-                raise ValueError
-            state = strict_json_loads(path.read_bytes())
-        except (OSError, ValueError):
-            raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
-                                 "supervisor_state_unavailable") from None
+        # The supervisor publishes state with os.replace(). On Windows, a reader
+        # can briefly observe the destination between replacement operations.
+        # Retry only OS-level access failures; malformed or unsafe state remains
+        # an immediate fail-closed error.
+        for read_attempt in range(3):
+            try:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_size > 65_536:
+                    raise ValueError
+                raw = path.read_bytes()
+                if len(raw) > 65_536:
+                    raise ValueError
+                state = strict_json_loads(raw)
+                break
+            except OSError:
+                if read_attempt == 2:
+                    raise ExecutionError(
+                        FailureCategory.RECONCILIATION_REQUIRED,
+                        "supervisor_state_unavailable") from None
+                time.sleep(0.01)
+            except ValueError:
+                raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
+                                     "supervisor_state_unavailable") from None
         if not isinstance(state, dict):
             raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
                                  "supervisor_state_malformed")

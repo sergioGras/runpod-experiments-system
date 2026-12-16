@@ -6,6 +6,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from runpod_experiments.contracts import (
     AttemptPlan, FailureCategory, ManifestFile, PodProvisioningSpec, QuoteObservation,
@@ -634,6 +635,66 @@ class GPUSupervisionTests(unittest.TestCase):
         restarted = self.make_monitor(self.valid_probe)
         self.assertEqual(restarted.observe(), "delete_requested")
         self.assertEqual(self.provider.delete_calls, ["pod-gpu-1"])
+
+
+class SupervisorStateReadTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="supervisor-state-read-test-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "supervisor.json"
+        self.path.write_text('{"ready":true}', encoding="utf-8")
+
+    def test_state_reader_retries_one_transient_atomic_replace_gap(self):
+        real_lstat = self.path.lstat
+        calls = 0
+
+        def fail_once(_path):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise FileNotFoundError("synthetic replace gap")
+            return real_lstat()
+
+        with patch.object(type(self.path), "lstat", new=fail_once):
+            state = SerialExecutionEngine._read_state(self.path)
+
+        self.assertEqual(state, {"ready": True})
+        self.assertEqual(calls, 2)
+
+    def test_state_reader_remains_fail_closed_after_bounded_transient_errors(self):
+        calls = 0
+
+        def always_missing(_path):
+            nonlocal calls
+            calls += 1
+            raise FileNotFoundError("synthetic persistent absence")
+
+        with patch.object(type(self.path), "lstat", new=always_missing), \
+                patch("runpod_experiments.serial_engine.time.sleep"):
+            with self.assertRaises(ExecutionError) as caught:
+                SerialExecutionEngine._read_state(self.path)
+
+        self.assertEqual(caught.exception.category,
+                         FailureCategory.RECONCILIATION_REQUIRED)
+        self.assertEqual(caught.exception.code, "supervisor_state_unavailable")
+        self.assertEqual(calls, 3)
+
+    def test_state_reader_does_not_retry_malformed_json(self):
+        self.path.write_text("[]", encoding="utf-8")
+        calls = 0
+        real_lstat = self.path.lstat
+
+        def counted_lstat(_path):
+            nonlocal calls
+            calls += 1
+            return real_lstat()
+
+        with patch.object(type(self.path), "lstat", new=counted_lstat):
+            with self.assertRaises(ExecutionError) as caught:
+                SerialExecutionEngine._read_state(self.path)
+
+        self.assertEqual(caught.exception.code, "supervisor_state_malformed")
+        self.assertEqual(calls, 1)
 
 
 if __name__ == "__main__":
