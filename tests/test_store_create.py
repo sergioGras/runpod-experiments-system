@@ -686,6 +686,9 @@ class StoreCreateControllerTests(unittest.TestCase):
     def test_store_serial_engine_runs_one_fake_attempt_and_confirms_cleanup(self):
         self._run_fake_serial_engine_attempt()
 
+    def test_serial_engine_can_stop_its_supervisor_when_controller_exits(self):
+        self._run_fake_serial_engine_attempt(stop_supervisor_on_controller_exit=True)
+
     def test_serial_engine_delivers_approved_secret_only_to_opted_in_workload_launcher(self):
         secret = "synthetic-secret-value-never-persist"
         result, delivered, secret_names, plan = self._run_fake_serial_engine_attempt(
@@ -734,8 +737,11 @@ class StoreCreateControllerTests(unittest.TestCase):
         self.assertEqual(result.outcome.cleanup_status.value, "confirmed")
 
     def _run_fake_serial_engine_attempt(self, *, setup_failure=None, workload_failure=None,
-                                        secret_required=False, secret_value=None):
+                                        secret_required=False, secret_value=None,
+                                        stop_supervisor_on_controller_exit=False):
         collector_limits = {}
+        supervisor_calls = []
+        supervisor_processes = []
         self.store.cancel_uncreated(self.attempt["attempt_id"])
         worker = b"synthetic serial worker"
         setup = b"synthetic reviewed setup script"
@@ -779,7 +785,8 @@ class StoreCreateControllerTests(unittest.TestCase):
         self.client._create_pod = create_pod
         self.client._delete_pod = delete_pod
 
-        def supervisor_launcher(_config, selected_attempt, project_id, directory):
+        def supervisor_launcher(_config, selected_attempt, project_id, directory, **kwargs):
+            supervisor_calls.append(kwargs)
             directory = Path(directory)
             directory.mkdir(parents=True, exist_ok=True)
             monitor = StoreCleanupMonitor(
@@ -815,7 +822,10 @@ class StoreCreateControllerTests(unittest.TestCase):
                         self.returncode = 0
                     return self.returncode
 
-            return FakeSupervisor()
+            process = FakeSupervisor()
+            process.stdin = io.BytesIO()
+            supervisor_processes.append(process)
+            return process
 
         class Collector:
             def poll(self):
@@ -911,6 +921,7 @@ class StoreCreateControllerTests(unittest.TestCase):
             collector_launcher=collector_launcher,
             uploader=uploader,
             process_launcher=process_launcher,
+            stop_supervisor_on_controller_exit=stop_supervisor_on_controller_exit,
             clock=lambda: self.now, sleep=lambda _duration: None)
         workload = AttemptWorkload(
             source_root, self.root / "id_ed25519", self.root / "known_hosts",
@@ -930,6 +941,10 @@ class StoreCreateControllerTests(unittest.TestCase):
             secret_provider=(lambda names: ({name: secret_value for name in names})
                              if secret_required else None),
             cleanup_timeout_seconds=3)
+        self.assertEqual(supervisor_calls, [
+            {"stop_on_controller_exit": True}
+            if stop_supervisor_on_controller_exit else {}])
+        self.assertTrue(supervisor_processes[0].stdin.closed)
         if secret_required:
             return result, delivered_secrets, [workload.secret_environment_names], plan
         if workload_failure == "poll":

@@ -881,7 +881,7 @@ def build_client(*, store, attempt_id, purpose):
             "attempt_id": attempt.attempt_id, "purpose": "collector"})
         self.assertEqual(json.loads(process.args[3]), [str(factory_root)])
 
-    def test_real_detached_store_supervisor_survives_launcher_parent_exit(self):
+    def test_real_detached_store_supervisor_stops_after_controller_parent_exit(self):
         factory_module = self.root / "detached_fake_provider.py"
         factory_module.write_text('''
 import json
@@ -925,7 +925,6 @@ def build(*, store, attempt_id, purpose):
         store.reserve_attempt(plan, attempt, pod_name(1))
         control = self.root / "detached-control"
         control.mkdir()
-        (control / "stop.request").touch()
         gate = self.root / "release-provider-read"
         factory_marker = self.root / "provider-factory-used.json"
         package_parent = Path(__import__("runpod_experiments").__file__).resolve().parent.parent
@@ -940,7 +939,7 @@ root = Path(sys.argv[2]); state_root = Path(sys.argv[3]); control = Path(sys.arg
 project, attempt = sys.argv[5], sys.argv[6]
 os.environ["RUNPOD_TEST_RELEASE_FILE"] = sys.argv[7]
 child = launch_execution_store(StateStoreConfig(state_root, "TEST-HOST"), attempt,
-                               project, control)
+                               project, control, stop_on_controller_exit=True)
 (root / "child.pid").write_text(str(child.pid), encoding="ascii")
 '''
         env = dict(os.environ)
@@ -965,6 +964,8 @@ child = launch_execution_store(StateStoreConfig(state_root, "TEST-HOST"), attemp
         self.assertEqual(json.loads(factory_marker.read_text(encoding="utf-8")), {
             "attempt_id": attempt.attempt_id, "purpose": "supervisor"})
         # The fake provider read is blocked until after the launcher parent exits.
+        # The real supervisor PID must observe EOF on its controller pipe after
+        # the parent exits, then cancel this still-uncreated attempt.
         gate.touch()
         state_path = control / "supervisor.json"
         deadline = time.monotonic() + 20
@@ -976,6 +977,7 @@ child = launch_execution_store(StateStoreConfig(state_root, "TEST-HOST"), attemp
         self.assertEqual(state["pid"], child_pid)
         self.assertTrue(state["ready"])
         self.assertTrue(state["not_created"])
+        self.assertEqual(state["stop_reason"], "controller_exited")
         self.assertEqual(state["attempt_sha256"],
                          store.get_attempt(attempt.attempt_id)["attempt_sha256"])
         self.assertEqual(store.get_attempt(attempt.attempt_id)["state"], "cancelled")

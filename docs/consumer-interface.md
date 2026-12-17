@@ -13,10 +13,11 @@ installed package in the controller and detached processes.
 
 ## Supervision and cleanup
 
-The monitor polls the exact owned Pod after its ID is bound. Inventory is used
-to reconcile an unbound create and confirm absence when the exact Pod is
-missing or terminated. A heartbeat timeout means timely supervision was lost;
-classify it with the stage events and exact cleanup state.
+The monitor polls the exact owned Pod after its ID is bound. A healthy poll
+uses the exact detail endpoint; broad inventory is reserved for an unbound
+create or for absence and termination reconciliation. A heartbeat timeout
+means timely supervision was lost; classify it with stage events and exact
+cleanup state.
 
 The supervisor state may include `last_error_type` and a sanitized
 `last_error_code` for the latest monitor exception. Codes contain only a
@@ -32,8 +33,9 @@ the launch context and installed package on the controlling host.
 
 ## Upgrade
 
-The optional diagnostic field is additive and does not change approval,
-execution-store schema, heartbeat decisions or scientific verdicts. Update the
+The sanitized diagnostic field is additive and does not change approval,
+execution-store schema, heartbeat policy or scientific verdicts. The optional
+controller-exit setting requests cleanup when the controller exits. Update the
 immutable package pin, verify the installed revision and run consumer
 conformance checks before launching new work. Existing attempts keep their
 original runtime and plan. Each consumer owns its approval, disclosure boundary,
