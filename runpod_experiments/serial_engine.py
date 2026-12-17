@@ -466,6 +466,12 @@ class SerialExecutionEngine:
                         workload_process.wait(timeout=5)
                     except (OSError, subprocess.SubprocessError):
                         pass
+            close_workload = getattr(workload_process, "close", None)
+            if callable(close_workload):
+                try:
+                    close_workload()
+                except Exception:
+                    pass
         if collector_process is not None:
             try:
                 (supervisor_directory.parent / "collector" / "collection.stop").touch(exist_ok=True)

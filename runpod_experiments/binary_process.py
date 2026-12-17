@@ -84,6 +84,10 @@ class BinaryProcess:
                     break
                 except Full:
                     pass
+            try:
+                self.process.stdout.close()
+            except (OSError, ValueError):
+                pass
 
     def send(self, data, timeout=60):
         positive_seconds(timeout)
@@ -147,8 +151,17 @@ class BinaryProcess:
         if self.process.stdin and not self.process.stdin.closed:
             self.process.stdin.close()
 
+    def _close_stdin_if_idle(self):
+        if self._writer and self._writer.is_alive():
+            return
+        try:
+            self.close_stdin()
+        except (OSError, ValueError):
+            pass
+
     def _release_exit_resources(self) -> None:
         self._timer.cancel()
+        self._close_stdin_if_idle()
         if self._stderr is not None:
             self._stderr.close()
 
@@ -164,6 +177,25 @@ class BinaryProcess:
         self._release_exit_resources()
         return result
 
+    def close(self, timeout=5):
+        """Release local pipe handles after the child has exited."""
+        positive_seconds(timeout)
+        if self.process.poll() is None:
+            return
+        self._timer.cancel()
+        self._closed.set()
+        if self._writer:
+            self._writer.join(timeout=timeout)
+        self._close_stdin_if_idle()
+        self._reader.join(timeout=timeout)
+        if not self._reader.is_alive():
+            try:
+                self.process.stdout.close()
+            except (OSError, ValueError):
+                pass
+        if self._stderr is not None and not self._stderr.closed:
+            self._stderr.close()
+
     def terminate(self, timeout=5):
         self._closed.set()
         self._timer.cancel()
@@ -178,8 +210,7 @@ class BinaryProcess:
             self._writer.join(timeout=timeout)
         self._reader.join(timeout=timeout)
         # Do not acquire a BufferedIO lock still held by a blocked thread.
-        if not self._writer or not self._writer.is_alive():
-            self.close_stdin()
+        self._close_stdin_if_idle()
         if not self._reader.is_alive():
             self.process.stdout.close()
         if self._stderr is not None and not self._stderr.closed:

@@ -10,6 +10,7 @@ installed package in the controller and detached processes.
 | `SerialExecutionEngine.run_attempt(plan, attempt_id, workload, ...)` | Supply an `AttemptWorkload`, public key path and optional `InteractiveDriver`. The engine handles the guarded lifecycle for one new reservation. |
 | `SerialExecutionEngine.recover_attempt(plan, attempt_id, ...)` | Resume collection and cleanup using the original plan and attempt ID. Recovery does not replay the workload or create another Pod. |
 | `SerialAttemptResult.outcome` and `.stage_events` | Review operational status, cleanup, billing and stage error codes separately. The consumer verifies scientific results and authorizes any new attempt. |
+| `BinaryProcess.close()` | Direct users release the local pipe handles after the child exits. `SerialExecutionEngine` does this during workload cleanup for interactive processes. |
 
 ## Supervision and cleanup
 
