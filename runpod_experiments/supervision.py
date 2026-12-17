@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import re
 import time
 from pathlib import Path
 from runpod_experiments.attempts import AttemptError, reconcile_candidate
@@ -678,6 +679,10 @@ def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_lim
             errors += 1
             state["stopping"] = state["stopping"] or monitor.stopping
             state["last_error_type"] = type(error).__name__
+            state.pop("last_error_code", None)
+            code = getattr(error, "code", None)
+            if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", code):
+                state["last_error_code"] = code
             if errors >= error_limit:
                 state["stopping"] = True
                 state.setdefault("stop_reason", "supervisor_error_limit")

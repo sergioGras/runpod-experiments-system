@@ -9,6 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from runpod_experiments.attempts import AttemptError, AttemptLedger, reconcile_candidate
+from runpod_experiments.contracts import FailureCategory
+from runpod_experiments.errors import ExecutionError
 from runpod_experiments.ownership import delete_attempt
 from runpod_experiments.supervision import CleanupMonitor, run_supervisor
 from runpod_experiments.runpod import ProviderError
@@ -168,6 +170,50 @@ class AttemptTests(unittest.TestCase):
             self.assertTrue(state["stopping"])
             self.assertEqual(state["stop_reason"], "supervisor_error_limit")
             self.assertEqual(state["last_error_type"], "RuntimeError")
+
+    def test_supervisor_persists_only_a_sanitized_execution_error_code(self):
+        with tempfile.TemporaryDirectory() as directory:
+            class FakeClient:
+                def pods(self): return []
+            class FakeMonitor:
+                client = FakeClient()
+                attempt_id, project_id, policy, stopping = "a", "synthetic", None, False
+                def observe(self, stop=False):
+                    raise ExecutionError(
+                        FailureCategory.TRANSIENT_READ, "pod_detail_timeout")
+
+            state = run_supervisor(
+                FakeMonitor(), directory, 200, interval=1, error_limit=1,
+                clock=lambda: 100, sleep=lambda _: None, max_polls=1)
+            persisted = json.loads(
+                (Path(directory) / "supervisor.json").read_bytes())
+            self.assertEqual(state["last_error_type"], "ExecutionError")
+            self.assertEqual(state["last_error_code"], "pod_detail_timeout")
+            self.assertEqual(persisted["last_error_code"], "pod_detail_timeout")
+            self.assertNotIn("last_error_message", state)
+            self.assertNotIn("error message", json.dumps(persisted))
+
+    def test_supervisor_drops_malformed_error_codes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            class FakeClient:
+                def pods(self): return []
+            class FakeMonitor:
+                client = FakeClient()
+                attempt_id, project_id, policy, stopping = "a", "synthetic", None, False
+                def observe(self, stop=False):
+                    error = ExecutionError(
+                        FailureCategory.TRANSIENT_READ, "pod_detail_timeout")
+                    error.code = "private value with spaces"
+                    raise error
+
+            state = run_supervisor(
+                FakeMonitor(), directory, 200, interval=1, error_limit=1,
+                clock=lambda: 100, sleep=lambda _: None, max_polls=1)
+            persisted = json.loads(
+                (Path(directory) / "supervisor.json").read_bytes())
+            self.assertNotIn("last_error_code", state)
+            self.assertNotIn("last_error_code", persisted)
+            self.assertNotIn("private value", json.dumps(persisted))
 
     def test_supervisor_recovers_from_a_transient_windows_heartbeat_replace_error(self):
         self._check_supervisor_replace_errors(1, None)
