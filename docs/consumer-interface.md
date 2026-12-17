@@ -26,6 +26,10 @@ bounded lowercase identifier; raw exception messages are not persisted. This
 field is diagnostic evidence. The durable stage event and cleanup record remain
 authoritative for attempt status.
 
+`stop_reason` keeps the first latched cause through later termination polls.
+Read it together with `last_error_code`, stage events and the cleanup record;
+cleanup polling does not replace the original stop cause.
+
 Set `stop_supervisor_on_controller_exit=True` on the serial engine to request
 guarded cleanup if its controller exits. Direct callers of
 `supervisor_process.launch_execution_store` use `stop_on_controller_exit=True`

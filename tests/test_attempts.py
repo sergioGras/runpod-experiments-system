@@ -193,6 +193,39 @@ class AttemptTests(unittest.TestCase):
             self.assertNotIn("last_error_message", state)
             self.assertNotIn("error message", json.dumps(persisted))
 
+    def test_supervisor_preserves_first_stop_reason_through_cleanup_polls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            class FakeClient:
+                def pods(self): return []
+
+            class FakeMonitor:
+                client = FakeClient()
+                attempt_id, project_id, policy, stopping = "a", "synthetic", None, False
+
+                def __init__(self):
+                    self.calls = 0
+                    self.stop_reason = None
+
+                def observe(self, stop=False):
+                    self.calls += 1
+                    if self.calls == 1:
+                        raise ExecutionError(
+                            FailureCategory.TRANSIENT_READ, "pod_detail_timeout")
+                    self.stop_reason = "stop_file_requested"
+                    self.stopping = True
+                    return "terminated"
+
+            state = run_supervisor(
+                FakeMonitor(), directory, 200, interval=1, error_limit=1,
+                clock=lambda: 100, sleep=lambda _: None, max_polls=2)
+            persisted = json.loads(
+                (Path(directory) / "supervisor.json").read_bytes())
+            self.assertTrue(state["terminated"])
+            self.assertEqual(state["stop_reason"], "supervisor_error_limit")
+            self.assertEqual(persisted["stop_reason"], "supervisor_error_limit")
+            self.assertEqual(state["last_error_code"], "pod_detail_timeout")
+            self.assertEqual(persisted["last_error_code"], "pod_detail_timeout")
+
     def test_supervisor_drops_malformed_error_codes(self):
         with tempfile.TemporaryDirectory() as directory:
             class FakeClient:

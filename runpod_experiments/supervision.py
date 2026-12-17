@@ -667,10 +667,10 @@ def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_lim
                 isinstance(monotonic_now, bool) or not isinstance(monotonic_now, (int, float)) or
                 not math.isfinite(monotonic_now)):
             state["stopping"] = True
-            state["stop_reason"] = "supervisor_clock_invalid"
+            state.setdefault("stop_reason", "supervisor_clock_invalid")
         elif now < last_wall_epoch:
             state["stopping"] = True
-            state["stop_reason"] = "wall_clock_moved_backwards"
+            state.setdefault("stop_reason", "wall_clock_moved_backwards")
         elif now >= deadline_epoch or monotonic_now >= monotonic_deadline:
             state["stopping"] = True
             state.setdefault("stop_reason", "supervisor_deadline")
@@ -688,7 +688,7 @@ def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_lim
             outcome = monitor.observe(stop=state["stopping"])
             state["stopping"] = state["stopping"] or monitor.stopping
             if getattr(monitor, "stop_reason", None) is not None:
-                state["stop_reason"] = monitor.stop_reason
+                state.setdefault("stop_reason", monitor.stop_reason)
             if hasattr(monitor, "gpu_runtime_status"):
                 state["gpu_runtime_status"] = monitor.gpu_runtime_status
                 if monitor.gpu_runtime_error_code is None:
@@ -724,11 +724,11 @@ def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_lim
         if (isinstance(heartbeat, bool) or not isinstance(heartbeat, (int, float)) or
                 not math.isfinite(heartbeat)):
             state["stopping"] = True
-            state["stop_reason"] = "supervisor_clock_invalid"
+            state.setdefault("stop_reason", "supervisor_clock_invalid")
             heartbeat = last_wall_epoch
         elif heartbeat < last_wall_epoch:
             state["stopping"] = True
-            state["stop_reason"] = "wall_clock_moved_backwards"
+            state.setdefault("stop_reason", "wall_clock_moved_backwards")
             heartbeat = last_wall_epoch
         last_wall_epoch = float(heartbeat)
         state.update({"heartbeat_epoch": last_wall_epoch, "polls": polls,
