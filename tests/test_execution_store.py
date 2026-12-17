@@ -941,6 +941,7 @@ os.environ["RUNPOD_TEST_RELEASE_FILE"] = sys.argv[7]
 child = launch_execution_store(StateStoreConfig(state_root, "TEST-HOST"), attempt,
                                project, control, stop_on_controller_exit=True)
 (root / "child.pid").write_text(str(child.pid), encoding="ascii")
+child.stdin.close()
 '''
         env = dict(os.environ)
         # The parent and child see only the shared package through the

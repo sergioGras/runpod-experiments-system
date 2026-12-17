@@ -204,8 +204,11 @@ def main():
                 # Unbuffered duplicate avoids holding the interpreter's stdin
                 # buffer lock if the supervisor completes while still waiting.
                 pipe = os.fdopen(os.dup(sys.stdin.fileno()), "rb", buffering=0)
-                run_supervisor(monitor, args.directory, args.deadline,
-                               controller_exited=_watch_controller_pipe(pipe))
+                try:
+                    run_supervisor(monitor, args.directory, args.deadline,
+                                   controller_exited=_watch_controller_pipe(pipe))
+                finally:
+                    pipe.close()
             else:
                 run_supervisor(monitor, args.directory, args.deadline)
     finally:
