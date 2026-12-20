@@ -11,6 +11,7 @@ installed package in the controller and detached processes.
 | `SerialExecutionEngine.recover_attempt(plan, attempt_id, ...)` | Resume collection and cleanup using the original plan and attempt ID. Recovery does not replay the workload or create another Pod. |
 | `SerialAttemptResult.outcome` and `.stage_events` | Review operational status, cleanup, billing and stage error codes separately. The consumer verifies scientific results and authorizes any new attempt. |
 | `BinaryProcess.close()` | Direct users release the local pipe handles after the child exits. `SerialExecutionEngine` does this during workload cleanup for interactive processes. |
+| `staging.reclaim_upload_staging(store, attempt_id, attempts_root=..., retained_archive=...)` | After saving the attempt evidence, hold the consumer controller lock and pass the private attempts directory and retained canonical ZIP. Reclaims only the exact attempt's disposable `upload` directory. |
 
 ## Supervision and cleanup
 
@@ -35,6 +36,25 @@ guarded cleanup if its controller exits. Direct callers of
 `supervisor_process.launch_execution_store` use `stop_on_controller_exit=True`
 and keep the returned process handle and stdin open for the attempt. Qualify
 the launch context and installed package on the controlling host.
+
+## Local upload retention
+
+Call `reclaim_upload_staging` after each terminal attempt, including unsuccessful
+workloads, once the consumer has preserved the result and diagnostics it needs.
+The helper verifies the execution-store lifecycle and immutable transfer
+manifest, checks the retained ZIP and staged files against the declared sizes
+and hashes, and refuses unexpected files or linked paths. It writes a durable
+`staged-upload-reclaim.json` receipt before removing the verified staging copy.
+The receipt records the attempt, plan and manifest digests, retained archive,
+file count and bytes. Repeating the operation resumes an interrupted closeout
+or returns the completed receipt. Callers must retain the canonical ZIP and
+keep the attempt directory and evidence; the helper does not clean other files
+or change provider, accounting or scientific state. A refusal should be recorded
+as a local maintenance outcome and does not change the workload verdict.
+
+This is an opt-in consumer operation. Existing callers whose sole input is the
+upload directory must retain it until they have established an independently
+verified canonical replacement. No execution-store schema migration is required.
 
 ## Upgrade
 

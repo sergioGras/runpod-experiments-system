@@ -12,6 +12,7 @@ from types import ModuleType
 import threading
 import unittest
 import uuid
+import zipfile
 from unittest.mock import patch
 
 from runpod_experiments.contracts import (
@@ -43,6 +44,7 @@ from runpod_experiments.runpod import ProviderError
 from runpod_experiments.resource_policy import resource_profile_violation
 from runpod_experiments.create_spec import pod_create_request_sha256
 from runpod_experiments.state_config import StateStoreConfig
+from runpod_experiments.staging import reclaim_upload_staging
 from runpod_experiments.supervision import StoreCleanupMonitor, run_supervisor
 from runpod_experiments.supervisor_process import launch_execution_store
 
@@ -135,6 +137,54 @@ class ExecutionStoreTests(unittest.TestCase):
         self.store.bind_pod(attempt.attempt_id, f"pod-{number}", pod_name(number))
         self.store.request_stop(attempt.attempt_id)
         self.store.confirm_termination(attempt.attempt_id, f"pod-{number}", ONE)
+
+    def test_completed_upload_staging_is_reclaimed_only_with_verified_replacement(self):
+        content = b"synthetic upload"
+        manifest = TransferManifest((ManifestFile("data/fixture.bin", sha256_bytes(content),
+            len(content), TransferDirection.UPLOAD),), 1024, 4096)
+        attempt, _ = self.reserve(plan=replace(self.plan, transfers=manifest))
+        attempt_dir = self.root / "attempts" / attempt.attempt_id
+        staged = attempt_dir / "upload" / "data" / "fixture.bin"
+        staged.parent.mkdir(parents=True)
+        staged.write_bytes(content)
+        evidence = attempt_dir / "result.json"
+        evidence.write_text("{}", encoding="utf-8")
+        archive = self.root / "retained.zip"
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("data/fixture.bin", content)
+        def reclaim():
+            return reclaim_upload_staging(self.store, attempt.attempt_id,
+                attempts_root=attempt_dir.parent, retained_archive=archive)
+        with self.assertRaisesRegex(ValueError, "not confirmed terminal"):
+            reclaim()
+        self.assertTrue(staged.is_file())
+        self.activate_and_terminate(attempt)
+        self.assertEqual(self.store.transfer_manifest_for_attempt(attempt.attempt_id), manifest)
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("data/fixture.bin", b"wrong")
+        with self.assertRaises(ValueError):
+            reclaim()
+        self.assertTrue(staged.is_file())
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("data/fixture.bin", content)
+        extra = staged.parent / "unexpected.txt"
+        extra.write_text("preserve", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "unexpected entry"):
+            reclaim()
+        self.assertTrue(staged.is_file())
+        self.assertTrue(extra.is_file())
+        extra.unlink()
+        with patch.object(Path, "unlink", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                reclaim()
+        self.assertTrue(staged.is_file())
+        receipt = reclaim()
+        self.assertEqual(receipt["status"], "reclaimed")
+        self.assertEqual(receipt["reclaimable_bytes"], len(content))
+        self.assertFalse((attempt_dir / "upload").exists())
+        self.assertEqual(reclaim(), receipt)
+        self.assertTrue(archive.is_file())
+        self.assertTrue(evidence.is_file())
 
     def test_provider_factory_is_policy_bound_and_receives_exact_attempt_context(self):
         calls = []

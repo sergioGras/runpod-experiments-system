@@ -17,8 +17,9 @@ from typing import Any, Iterator
 
 from runpod_experiments.contracts import (
     AdmissionGroupScope, ApprovalScope, AttemptPlan, BillingObservation, ContractError, ExecutionPlan,
-    FailureCategory, PodProvisioningSpec, ProjectPolicy, QuoteObservation,
+    FailureCategory, ManifestFile, PodProvisioningSpec, ProjectPolicy, QuoteObservation,
     ResourceKind, ResourceProfile, SCHEMA_VERSION, StageEvent, StageStatus,
+    TransferDirection, TransferManifest,
     canonical_json_bytes, decode_document, encode_document, sha256_bytes,
     strict_json_loads, validate_attempt,
 )
@@ -1422,6 +1423,28 @@ class ExecutionStore:
             raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
                                  "execution_plan_mismatch") from None
         return True
+
+    def transfer_manifest_for_attempt(self, attempt_id: str) -> TransferManifest:
+        """Recover the verified transfer manifest from the immutable attempt plan."""
+        digest = self.plan_sha256_for_attempt(attempt_id)
+        with closing(self._connect()) as db:
+            row = db.execute("""SELECT p.document FROM execution_attempts a
+                JOIN execution_plans p ON p.plan_sha256=a.plan_sha256
+                WHERE a.attempt_id=? AND a.project_id=? AND a.plan_sha256=?""",
+                (attempt_id, self.project_id, digest)).fetchone()
+        try:
+            raw = bytes(row["document"])
+            if sha256_bytes(raw) != digest:
+                raise ContractError("stored plan digest differs")
+            payload = decode_document(raw, expected_kind="execution_plan")
+            transfers = payload["transfers"]
+            return TransferManifest(tuple(ManifestFile(item["path"], item["sha256"],
+                item["size_bytes"], TransferDirection(item["direction"]))
+                for item in transfers["files"]), transfers["max_file_bytes"],
+                transfers["max_total_bytes"])
+        except (ContractError, KeyError, TypeError, ValueError):
+            raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
+                                 "attempt_transfer_manifest_mismatch") from None
 
     def attempt_runtime_seconds(self, attempt_id: str) -> int:
         """Return the immutable runtime allowance recorded for one attempt."""
