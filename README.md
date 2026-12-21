@@ -4,39 +4,22 @@ Shared infrastructure for autonomous research experiments using RunPod. Current 
 
 The [cross-project unification roadmap](docs/unification-roadmap.md) proposes the common execution contracts and staged migration for the three consuming projects. It describes planned work, not currently supported capabilities.
 
-Development status: M0 and M1 are complete. M2's read-only provider adapter now
-includes synthetic-tested parsers for the documented REST v2 billing and
-resource-quote shapes. M2 remains open pending account-level qualification of
-billing behavior. The isolated design branch contains an internal SQLite
-admission/accounting store, a store-backed cleanup supervisor, and a
-store-backed one-shot create controller with offline test evidence. It binds a
-fresh quote, selected region, registered SSH-key fingerprint, project inventory,
-and independent supervisor state to a durable one-use create claim. The create
-path is connected to the internal serial engine, with passing complete fake
-CPU and GPU attempt scenarios. It has not been qualified against a RunPod account.
-The internal M10 preview uses execution-store schema v6, adds a parent
-admission scope, retains an explicit quiescent serial-store v4 migration, and
-provides a bounded runner that executes separately approved
-child jobs through independent serial-engine supervisors. Parent/child admission,
-process-race, installed wheel/sdist and focused consumer adapter tests pass with
-synthetic fixtures. Same-group concurrent create claims verify sibling
-lifecycle projections and fail closed on a corrupt peer. The two-child
-fake-provider path confirms independent watchdogs, exact cleanup and sibling
-failure isolation. Partition also has an
-opt-in adapter preview mapping its P020 parent/child limits and guarded API to
-the shared store. The CPU/GPU rule is per child: a CPU-suitable child remains
-CPU even when a sibling requires a GPU. P020's active coordinator and custom
-worker lifecycle are not cut over. M3 through M6 qualification remains open;
-no active consumer entrypoint or package pin adopts the preview. These changes
-are not part of the pinned 0.1.0 package; existing consumers and their current
-package pins remain unchanged.
+The store-backed serial runtime uses contract schema v4 and execution-store
+schema v6. Hybrid, MIAP and Partition have exercised project-specific paths
+through earlier pinned revisions. Their research-specific adapters, approvals,
+scientific acceptance and existing run state remain local. Historical design
+and test reports describe the exact revisions evaluated at the time.
 
-The latest isolated candidate uses contract schema v4 and execution-store
-schema v6 (the M10 parent/child extension is retained). Approval scopes can
-bind an allowlist of secret environment-variable names; values are supplied at
-runtime through a bounded direct-SSH stdin channel
-and are excluded from command arguments and worker logs. This is synthetic-only
-engineering evidence, not a released or consumer-adopted capability.
+The consolidated source incorporates the shared supervision, retry, GPU
+host-key readiness, controller-exit, verified staging reclamation, optional
+owner-expiry, and resumable direct-upload corrections. The consumer interface
+describes the calling and upgrade requirements. The parent/child engine has
+synthetic concurrent admission and cleanup coverage; qualification of every
+consumer workflow, live transport and billing behavior remains separate.
+
+For new work, use the latest qualified exact commit on `master`. Follow the
+[short-lived branch workflow](CONTRIBUTING.md) to submit and integrate fixes.
+Source-bound active or historical attempts retain their original package.
 
 The source-corrected retry candidate adds an opt-in finite retry allowance for
 a terminal workload failure after a consumer records a corrected source. The

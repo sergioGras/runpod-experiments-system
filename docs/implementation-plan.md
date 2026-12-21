@@ -30,9 +30,10 @@ consumer acceptance remain open; the candidate is not adopted or released.
 
 ## Working rules
 
-- Implement and validate one bounded milestone at a time in an isolated branch or
-  worktree. Keep the currently pinned library checkout and active controllers
-  intact until that consumer's cutover gate passes.
+- Implement and validate one bounded milestone at a time using the short-lived
+  branch workflow in [CONTRIBUTING.md](../CONTRIBUTING.md). Integrate qualified
+  corrections into master promptly. Preserve exact active controller artifacts
+  until the consumer's cutover gate passes.
 - Add tests alongside each behavioral change. After the consumer migrations,
   perform a separate integrated acceptance phase. Testing is not deferred until
   all infrastructure has been replaced.

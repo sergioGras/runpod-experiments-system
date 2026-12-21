@@ -41,18 +41,21 @@
 
 ## Safe development and handoff
 
-- A consumer may pin the exact Git HEAD and cleanliness of the main checkout.
-  Develop in an isolated branch/worktree until installed-artifact adoption removes
-  that coupling. Never change an active controller's package or state in place.
+- Treat `master` as the maintained shared version. Fetch it before starting a
+  fix or preparing new work. Use a short-lived branch/worktree for a narrowly
+  scoped change when isolation is needed; merge the validated fix back into
+  `master` and remove the temporary branch/worktree when its evidence is retained.
+  Never change an active controller's package or state in place.
 - Preserve unrelated changes. Commit validated milestones with explicit paths;
   never stage the whole tree indiscriminately. Fetch/inspect before a push and
   verify classification/destination. Never force-push or publish private artifacts.
-- For every validated shared defect fix, commit, push to a reviewed branch on
-  the authorized shared remote, and verify that the exact revision is reachable
-  there. Track the affected consumers until each has accepted, committed and
-  pushed its exact pin or recorded why adoption is inapplicable or deferred.
-  Preserve the source and package binding of active and historical runs. Record
-  the revision and blocker if any push or adoption cannot be completed.
+- Follow the short shared maintenance workflow in CONTRIBUTING.md. The agent
+  finding a generic defect owns its resolution and integration into `master`.
+  Other consumers check for updates before new work and own their compatibility
+  fixes. Use a GitHub pull request or a named candidate branch when concurrent
+  work needs review; the shared master and commit history are the normal notice
+  mechanism. Record any deferred adoption and exact reason, and preserve the
+  source and package binding of active and historical runs.
 - Record milestone evidence, compatibility impact and incomplete gates honestly.
   Do not describe planned APIs, unrun live paths or baseline old-stack tests as
   completed integrated functionality. Publishing/releasing follows the owner's

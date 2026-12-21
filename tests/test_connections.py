@@ -12,12 +12,13 @@ from pathlib import Path
 
 from runpod_experiments.artifacts import ArtifactStore
 from runpod_experiments.collection import collect_once
-from runpod_experiments.runpod import ProviderError, RunPodClient
+from runpod_experiments.runpod import ProviderError
 from runpod_experiments.ssh import SSHFetcher, bootstrap_tofu, ssh_public_key_fingerprint
 from runpod_experiments.attempts import AttemptLedger, AttemptError
 from runpod_experiments.run_collection import collect_owned_once
 from runpod_experiments.upload import upload_bundle
 from upload_test_support import direct_upload_runner
+from support import fake_transport_client
 from runpod_experiments.remote_process import start_python
 
 
@@ -96,7 +97,7 @@ class ConnectionTests(unittest.TestCase):
         def opener(request, timeout):
             calls.append(request)
             return io.BytesIO(json.dumps(response).encode())
-        client = RunPodClient("private-token", opener=opener)
+        client = fake_transport_client("private-token", opener=opener)
         result = client.pod_billing("pod-123", start_time="2026-11-11T08:00:00Z",
             end_time="2026-11-11T10:00:00Z")
         self.assertEqual(result, response)
@@ -116,7 +117,7 @@ class ConnectionTests(unittest.TestCase):
             record = {"podId": "other", "startTime": "2026-11-11T08:00:00Z",
                       "endTime": "2026-11-11T09:00:00Z", "totalAmount": 0}
             return io.BytesIO(json.dumps(pod_billing_response("pod-1", [record])).encode())
-        client = RunPodClient("test-key", opener=opener)
+        client = fake_transport_client("test-key", opener=opener)
         with self.assertRaises(ValueError):
             client.pod_billing("../pod")
         with self.assertRaises(ValueError):
@@ -141,7 +142,7 @@ class ConnectionTests(unittest.TestCase):
     def test_pod_billing_rejects_missing_amount_and_overlapping_periods(self):
         response = pod_billing_response("pod-1", [{"podId": "pod-1",
             "startTime": "2026-11-11T08:00:00Z", "endTime": "2026-11-11T09:00:00Z"}])
-        client = RunPodClient("test-key", opener=lambda *_args, **_kwargs:
+        client = fake_transport_client("test-key", opener=lambda *_args, **_kwargs:
                               io.BytesIO(json.dumps(response).encode()))
         with self.assertRaisesRegex(ProviderError, "invalid amount"):
             client.pod_billing("pod-1", start_time="2026-11-11T08:00:00Z",
@@ -161,7 +162,7 @@ class ConnectionTests(unittest.TestCase):
         def opener(request, timeout):
             requests.append(request.full_url)
             return io.BytesIO(json.dumps(next(pages)).encode())
-        client = RunPodClient("private-token", opener=opener)
+        client = fake_transport_client("private-token", opener=opener)
         self.assertEqual([p["id"] for p in client.pods()], ["a", "b"])
         self.assertTrue(requests[1].endswith("?cursor=next"))
         client._opener = lambda request, timeout: io.BytesIO(b'{"pods":[],"pagination":{"hasNextPage":true,"nextCursor":"same"}}')
@@ -172,7 +173,7 @@ class ConnectionTests(unittest.TestCase):
         def opener(request, timeout):
             raise urllib.error.HTTPError(request.full_url, 403, "secret-body", {}, None)
         with self.assertRaises(ProviderError) as caught:
-            RunPodClient("private-token", opener=opener).pod("pod-1")
+            fake_transport_client("private-token", opener=opener).pod("pod-1")
         self.assertEqual(caught.exception.status, 403)
         self.assertNotIn("secret", str(caught.exception))
         self.assertNotIn("private-token", str(caught.exception))
@@ -186,7 +187,7 @@ class ConnectionTests(unittest.TestCase):
             calls.append(request)
             return io.BytesIO(json.dumps({"keys": [key_line]}).encode())
 
-        client = RunPodClient("test-key", opener=opener)
+        client = fake_transport_client("test-key", opener=opener)
         fingerprints = client.ssh_key_fingerprints()
         self.assertEqual(fingerprints, frozenset({ssh_public_key_fingerprint(key_line)}))
         self.assertEqual(calls[0].get_method(), "GET")
@@ -202,12 +203,12 @@ class ConnectionTests(unittest.TestCase):
         def opener(request, timeout):
             calls.append(request)
             return io.BytesIO(b'{"price":{"securePerVcpu":0.03}}')
-        offer = RunPodClient("test-key", opener=opener).cpu_offer("cpu3c", 4)
+        offer = fake_transport_client("test-key", opener=opener).cpu_offer("cpu3c", 4)
         self.assertEqual(offer["price"]["securePerVcpu"], 0.03)
         self.assertEqual(calls[0].get_method(), "GET")
         self.assertIn("vcpuCount=4", calls[0].full_url)
         with self.assertRaises(ValueError):
-            RunPodClient("test-key", opener=opener).cpu_offer("../pod", 4)
+            fake_transport_client("test-key", opener=opener).cpu_offer("../pod", 4)
 
     def test_ssh_collection_retries_and_preserves_versions(self):
         with tempfile.TemporaryDirectory() as directory:

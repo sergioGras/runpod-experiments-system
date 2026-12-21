@@ -10,8 +10,8 @@ from runpod_experiments.errors import (
 from runpod_experiments.billing import billing_period_bounds
 from runpod_experiments.provider import PodObservation, ProviderAdapter
 from runpod_experiments.quotes import normalize_cpu_quote, normalize_gpu_quote
-from runpod_experiments.runpod import ProviderError, RunPodClient
-from support import FakeProvider
+from runpod_experiments.runpod import ProviderError
+from support import FakeProvider, fake_transport_client
 
 
 ZERO = "0" * 64
@@ -333,7 +333,7 @@ class InventoryPaginationBoundsTests(unittest.TestCase):
                     "pagination": {"hasNextPage": True, "nextCursor": "next"}}
             return io.BytesIO(json.dumps(body).encode("utf-8"))
 
-        client = RunPodClient("synthetic-key", opener=opener)
+        client = fake_transport_client("synthetic-key", opener=opener)
         with self.assertRaisesRegex(ProviderError, "page limit"):
             client.pods(max_pages=1)
         self.assertEqual(len(calls), 1)
@@ -344,13 +344,13 @@ class InventoryPaginationBoundsTests(unittest.TestCase):
             return io.BytesIO(json.dumps(body).encode("utf-8"))
 
         with self.assertRaisesRegex(ProviderError, "item limit"):
-            RunPodClient("synthetic-key", opener=two_pods).pods(max_pods=1)
+            fake_transport_client("synthetic-key", opener=two_pods).pods(max_pods=1)
         with self.assertRaisesRegex(ValueError, "bounds"):
-            RunPodClient("synthetic-key", opener=two_pods).pods(max_pages=True)
+            fake_transport_client("synthetic-key", opener=two_pods).pods(max_pages=True)
 
     def test_provider_response_body_has_a_byte_limit(self):
         with patch("runpod_experiments.runpod.MAX_RESPONSE_BYTES", 4):
-            client = RunPodClient("synthetic-key", opener=lambda *_args, **_kwargs:
+            client = fake_transport_client("synthetic-key", opener=lambda *_args, **_kwargs:
                                   io.BytesIO(b"12345"))
             with self.assertRaisesRegex(ProviderError, "size limit") as caught:
                 client.pods()

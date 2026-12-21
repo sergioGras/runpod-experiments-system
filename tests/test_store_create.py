@@ -530,13 +530,17 @@ class StoreCreateControllerTests(unittest.TestCase):
 
         with patch("runpod_experiments.upload.time.monotonic", side_effect=lambda: elapsed), \
              patch("runpod_experiments.upload.time.sleep", side_effect=sleep) as wait, \
-             patch("runpod_experiments.upload.subprocess.run") as ssh:
-            self.assertEqual(upload_bundle(*options, timeout_seconds=4), 1)
+             patch("runpod_experiments.upload.subprocess.run",
+                   side_effect=direct_upload_runner()) as ssh:
+            self.assertEqual(upload_bundle(*options, timeout_seconds=4, runner=ssh), 1)
             wait.assert_called_once_with(1)
-            ssh.assert_called_once()
-            self.assertIn("StrictHostKeyChecking=yes", ssh.call_args.args[0])
-            self.assertEqual(ssh.call_args.kwargs["input"], b"fixture")
-            self.assertEqual(ssh.call_args.kwargs["timeout"], 3)
+            calls = ssh.call_args_list
+            self.assertGreater(len(calls), 1)
+            self.assertTrue(all("StrictHostKeyChecking=yes" in call.args[0]
+                                for call in calls))
+            self.assertEqual([call.kwargs["input"] for call in calls
+                              if call.kwargs["input"]], [b"fixture"])
+            self.assertTrue(all(call.kwargs["timeout"] == 3 for call in calls))
         self.assertEqual(len(self.client.create_calls), 1)
 
     def test_store_upload_does_not_retry_after_health_loss_or_use_invalid_endpoint(self):

@@ -21,30 +21,42 @@ adapter and explain why it cannot be expressed through existing capabilities.
 
 ## Change workflow
 
-1. Identify the affected contract, failure and consumers. Reconcile any active
-   resource before changing its controls. Preserve its current source/artifact pin.
+1. Fetch `origin/master` and identify the specific failure, intended behavior,
+   affected contract and regression check. The agent detecting the defect owns
+   its resolution. Preserve the source and artifact of existing attempts.
 2. Prepare a minimal synthetic reproduction in this repository. Inspect source
    ownership and disclosure rights before transferring anything from a private
    consumer; never copy its data, credentials, raw logs or scientific source into
    a public regression, issue or provider prompt.
-3. Implement the fix in an isolated branch/worktree with meaningful regression
-   coverage. Keep imports/ordinary tests free of live-provider access, including
-   subprocesses. Run relevant existing contracts and broader tests when warranted.
+3. Implement the smallest complete fix from current master. Use a temporary
+   branch/worktree when needed for isolation, with one clear purpose. Run the
+   shared regression and relevant tests offline, including subprocesses.
 4. Update the [consumer interface](docs/consumer-interface.md) for user-visible
    behavior. State any API, schema or pin changes consumers need. Keep routine
    change history in Git.
 5. Build/test the exact candidate artifact when packaging or process loading is
    affected. A detached supervisor must load the same reviewed package as its plan.
-6. Commit the validated correction, fetch and inspect the authorized shared
-   remote, push the reviewed branch, and verify the exact revision is reachable.
-   Keep consumer-specific details in the authorized consumer repositories.
-7. Record each known consumer's current pin and whether the correction applies.
-   Run affected consumer conformance checks, then update the exact pin, source
-   bindings, instructions and validation evidence where adoption passes. Commit
-   and push each qualified consumer update to its authorized remote and verify
-   the pushed revision. Record the reason when adoption is inapplicable or
-   deferred, and the prerequisite for a deferred update. Reconcile state at
-   cutover and preserve the package under an active controller.
+6. Fetch master again, resolve concurrent changes, run checks on the combined
+   result, and merge the reviewed correction into `master` on the authorized
+   remote. For overlapping or potentially breaking changes, publish a focused
+   candidate branch or pull request with the scope, tests and upgrade impact so
+   affected agents can check it. Use their offline compatibility evidence for
+   review; routine compatible fixes do not need unanimous manual approval.
+   Verify master contains the exact correction, then close the temporary
+   branch and remove its worktree after preserving any evidence.
+7. Each consumer checks the shared master before new work, compares it with its
+   exact installed pin, and adopts the latest qualified revision with its own
+   focused offline checks. Commit the updated pin and evidence; fix integration
+   defects at the layer that owns them and repeat the same workflow. Active and
+   historical source-bound attempts retain their original package. If adoption
+   cannot proceed, record the revision, concrete blocker and next check in the
+   consumer's existing integration record. Avoid indefinite divergent branches.
+
+This is a lightweight mainline workflow. Use Git history for normal notification
+of completed changes; a pull request is the optional coordination mechanism for
+concurrent or breaking changes. No separate approval board or notification
+service is required. A worktree is a temporary development checkout; a consumer
+uses the installed exact commit and does not need its own library worktree.
 
 A provider incident can require immediate exact-run cleanup through the current
 guarded controller. That operational response does not require swapping libraries

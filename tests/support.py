@@ -6,8 +6,9 @@ import os
 from pathlib import Path
 import tempfile
 from typing import Any
+from unittest.mock import patch
 
-from runpod_experiments.runpod import ProviderError
+from runpod_experiments.runpod import ProviderError, RunPodClient
 
 
 TEST_MODE_ENV = "RUNPOD_EXPERIMENTS_TEST_MODE"
@@ -84,6 +85,12 @@ class SyntheticWorkload:
 def temporary_state() -> tempfile.TemporaryDirectory[str]:
     """Return an isolated temporary location for future persistence tests."""
     return tempfile.TemporaryDirectory(prefix="runpod-experiments-test-")
+
+
+def fake_transport_client(api_key, *, opener, client_type=RunPodClient):
+    """Construct only a synthetic HTTP transport, even in global test mode."""
+    with patch.dict(os.environ, {TEST_MODE_ENV: "0"}):
+        return client_type(api_key, opener=opener)
 
 
 def test_mode_environment() -> dict[str, str]:

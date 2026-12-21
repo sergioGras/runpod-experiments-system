@@ -3,6 +3,7 @@ import unittest
 from runpod_experiments.planning import gpu_resource_policy, verify_gpu_quote
 from runpod_experiments.resource_policy import ResourcePolicy
 from runpod_experiments.runpod import RunPodClient
+from support import fake_transport_client
 
 
 IMAGE = "runpod/pytorch@sha256:" + "a" * 64
@@ -72,7 +73,7 @@ class GPUPolicyTests(unittest.TestCase):
             def _get(self, path):
                 observed.append(path)
                 return offer()
-        client = Client("test-key")
+        client = fake_transport_client("test-key", opener=lambda *_args, **_kwargs: self.fail("unexpected HTTP request"), client_type=Client)
         self.assertEqual(client.gpu_offer("NVIDIA A40", 1)["id"], "NVIDIA A40")
         self.assertEqual(observed, ["/catalog/gpus/NVIDIA%20A40?include=AVAILABILITY&product=POD&count=1"])
         self.assertEqual(client.gpu_offer("NVIDIA A40", 2, min_cuda_version="12.4")["id"],

@@ -413,12 +413,14 @@ class GPUSupervisionTests(unittest.TestCase):
                                 gpu_ssh_key_file, gpu_known_hosts, gpu_host_key_tofu=False,
                                 gpu_host_key_scan_executable=None,
                                 gpu_host_key_scan_quiet=False,
-                                reserve_cleanup_window=False):
+                                reserve_cleanup_window=False,
+                                stop_on_controller_exit=False):
             supervisor_launches.append((gpu_ssh_key_file, gpu_known_hosts,
                                         gpu_host_key_tofu,
                                         gpu_host_key_scan_executable,
                                         gpu_host_key_scan_quiet,
-                                        reserve_cleanup_window))
+                                        reserve_cleanup_window,
+                                        stop_on_controller_exit))
             launch_number = len(supervisor_launches)
             monitor = StoreCleanupMonitor(
                 provider, store, attempt_id, project_id, clock=lambda: self.now,
@@ -497,20 +499,21 @@ class GPUSupervisionTests(unittest.TestCase):
             create_controller_factory=create_controller_factory, uploader=uploader,
             process_launcher=lambda *_args, **_kwargs: type(
                 "Workload", (), {"poll": staticmethod(lambda: 0)})(),
+            stop_supervisor_on_controller_exit=True,
             clock=lambda: self.now, sleep=lambda duration: time.sleep(min(duration, 0.002)))
         workload = AttemptWorkload(
             source_root, key_file, known_hosts, "/work", "worker.py", (), 30,
             ("result.json",), artifact_directory, gpu_host_key_tofu=True,
-            gpu_host_key_scan_executable=scanner, gpu_host_key_scan_quiet=True)
+            gpu_host_key_scan_executable=scanner, gpu_host_key_scan_quiet=True,
+            reserve_cleanup_window=True)
         result = engine.run_attempt(
             plan, attempt.attempt_id, workload,
             local_public_key_path=key_file, cleanup_timeout_seconds=5)
         self.assertTrue(upload_started, msg=f"{result.outcome}; {result.stage_events}; "
                         f"attempt={store.get_attempt(attempt.attempt_id)}; "
                         f"controller_errors={controller_errors}")
-        self.assertEqual(len(supervisor_launches), 2)
-        self.assertEqual(supervisor_launches[1],
-                         (key_file, known_hosts, True, scanner, True, False))
+        self.assertEqual(supervisor_launches,
+                         [(key_file, known_hosts, True, scanner, True, True, True)] * 2)
         self.assertEqual(result.pod_id, "pod-gpu-engine")
         stages = [event.stage for event in result.stage_events
                   if event.status is StageStatus.SUCCEEDED]
