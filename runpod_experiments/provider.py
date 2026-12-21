@@ -232,6 +232,9 @@ class ProviderAdapter:
             raise ExecutionError(FailureCategory.TRANSPORT_FAILURE, "attempt_pod_stopped")
         if observation.status != "RUNNING":
             raise ExecutionError(FailureCategory.TRANSIENT_READ, "attempt_pod_not_running")
+        if observation.resource_violation == "unverifiable_gpu_profile":
+            raise ExecutionError(FailureCategory.RESOURCE_MISMATCH,
+                                 "gpu_attestation_required")
         if observation.resource_violation is not None:
             raise ExecutionError(FailureCategory.RESOURCE_MISMATCH,
                                  "attempt_resource_shape_unverified")

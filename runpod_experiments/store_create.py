@@ -10,7 +10,7 @@ import time
 from runpod_experiments.contracts import (
     FailureCategory, ResourceKind, SUPERVISOR_HEARTBEAT_FUTURE_SKEW_SECONDS,
     SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS,
-    encode_document, sha256_bytes,
+    canonical_json_bytes, encode_document, sha256_bytes,
     strict_json_loads,
 )
 from runpod_experiments.errors import ExecutionError, ProviderOperation, normalize_provider_error
@@ -290,6 +290,24 @@ class StoreCreateController:
             if create_claimed:
                 self._require_reconciliation(attempt_id, "create_not_sent_after_claim")
             else:
+                category = getattr(getattr(error, "category", None), "value",
+                                   getattr(error, "category", None))
+                error_code = getattr(error, "code", None)
+                if category == FailureCategory.RESOURCE_MISMATCH.value:
+                    try:
+                        current = self.store.get_attempt(attempt_id)
+                        evidence = sha256_bytes(canonical_json_bytes({
+                            "attempt_sha256": current["attempt_sha256"],
+                            "error_code": error_code,
+                            "failure_category": category,
+                        }))
+                        self.store.record_precreate_failure(
+                            attempt_id, error_code,
+                            failure_category=FailureCategory.RESOURCE_MISMATCH,
+                            evidence_sha256=evidence)
+                    except Exception:
+                        # The original failure and guarded cancellation remain authoritative.
+                        pass
                 self._cancel_unclaimed_attempt(attempt_id)
             if isinstance(error, ExecutionError):
                 raise

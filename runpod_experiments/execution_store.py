@@ -55,6 +55,125 @@ _PROJECT_POLICY_CURRENT_FIELDS = _PROJECT_POLICY_FACTORY_FIELDS | {
 }
 
 
+def _precreate_retry_binding(max_attempts: int, max_precreate_retries: int,
+                             error_codes: tuple[str, ...] | list[str]) -> str:
+    material = {
+        "max_attempts": max_attempts,
+        "max_precreate_retries": max_precreate_retries,
+        "precreate_retryable_error_codes": list(error_codes),
+    }
+    return sha256_bytes(canonical_json_bytes(material))
+
+
+def _source_corrected_retry_binding(plan: ExecutionPlan) -> str:
+    return sha256_bytes(encode_document("retry_policy", plan.retry))
+
+
+def _source_corrected_retry_policy_compatible(
+    prior_plan: dict[str, Any], plan: ExecutionPlan,
+) -> bool:
+    prior_retry = prior_plan.get("retry")
+    if not isinstance(prior_retry, dict):
+        return False
+    current_retry = decode_document(
+        encode_document("retry_policy", plan.retry), expected_kind="retry_policy")
+    if "max_source_corrected_retries" not in prior_retry:
+        current_retry.pop("max_source_corrected_retries", None)
+    return prior_retry == current_retry
+
+
+def _source_corrected_transfer_compatible(
+    prior_plan: dict[str, Any], plan: ExecutionPlan,
+) -> bool:
+    """Allow corrected file contents only within the original transfer envelope.
+
+    Source fixes can change hashes and file sizes. They may not add/remove a
+    member, change its direction, or increase either finite byte cap. Consumers
+    remain responsible for reviewing the actual source and data classifications.
+    """
+    prior = prior_plan.get("transfers")
+    if not isinstance(prior, dict):
+        return False
+    try:
+        current_plan = decode_document(
+            encode_document("execution_plan", plan), expected_kind="execution_plan")
+        current = current_plan["transfers"]
+        prior_file_cap = prior["max_file_bytes"]
+        prior_total_cap = prior["max_total_bytes"]
+        prior_files = prior["files"]
+        current_files = plan.transfers.files
+        if (type(prior_file_cap) is not int or type(prior_total_cap) is not int or
+                prior_file_cap != plan.transfers.max_file_bytes or
+                prior_total_cap != plan.transfers.max_total_bytes or
+                not isinstance(prior_files, list) or len(prior_files) != len(current_files)):
+            return False
+        prior_members = {}
+        for item in prior_files:
+            if (not isinstance(item, dict) or
+                    set(item) != {"path", "sha256", "size_bytes", "direction"} or
+                    not isinstance(item["path"], str) or
+                    item["direction"] not in {"upload", "download"} or
+                    type(item["size_bytes"]) is not int or item["size_bytes"] < 0 or
+                    not isinstance(item["sha256"], str) or item["path"] in prior_members):
+                return False
+            prior_members[item["path"]] = item["direction"]
+        current_members = {item.path: item.direction.value for item in current_files}
+        if prior_members != current_members:
+            return False
+        if (any(item.size_bytes > prior_file_cap for item in current_files) or
+                sum(item.size_bytes for item in current_files) > prior_total_cap or
+                current.get("max_file_bytes") != prior_file_cap or
+                current.get("max_total_bytes") != prior_total_cap):
+            return False
+        return True
+    except (ContractError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _source_corrected_transfer_sha256(plan_or_payload: ExecutionPlan | dict[str, Any]) -> str:
+    if isinstance(plan_or_payload, ExecutionPlan):
+        payload = decode_document(
+            encode_document("execution_plan", plan_or_payload),
+            expected_kind="execution_plan")["transfers"]
+    else:
+        payload = plan_or_payload.get("transfers")
+    if not isinstance(payload, dict):
+        raise ContractError("source-corrected transfer manifest is malformed")
+    return sha256_bytes(canonical_json_bytes(payload))
+
+
+def _source_corrected_failure_category(
+    events: tuple[StageEvent, ...],
+) -> FailureCategory | None:
+    uploads = [event for event in events if event.stage == "upload"]
+    workloads = [event for event in events if event.stage == "workload"]
+    cleanups = [event for event in events if event.stage == "cleanup"]
+    relevant = (*uploads, *workloads, *cleanups)
+    if ([(event.status, event.error_code) for event in uploads] != [
+            (StageStatus.STARTED, None), (StageStatus.SUCCEEDED, None)] or
+            len(workloads) != 2 or
+            workloads[0].status is not StageStatus.STARTED or
+            workloads[0].error_code is not None or
+            workloads[1].status is not StageStatus.FAILED or
+            [(event.status, event.error_code) for event in cleanups] != [
+                (StageStatus.STARTED, None), (StageStatus.SUCCEEDED, None)] or
+            [event.sequence for event in relevant] != sorted(
+                event.sequence for event in relevant) or
+            len({event.sequence for event in relevant}) != len(relevant)):
+        return None
+    if any(event.stage in {"setup", "collection"} and
+           event.status is StageStatus.FAILED for event in events):
+        return None
+    failure = (workloads[1].failure_category, workloads[1].error_code)
+    allowed = {
+        (FailureCategory.WORKLOAD_FAILURE, "workload_exit_nonzero"),
+        # A transient supervisor-state read can fail the workload stage after
+        # the worker starts. Consumers must still provide their reviewed
+        # no-result/source-correction evidence, and this store requires a
+        # complete upload and confirmed cleanup lifecycle.
+        (FailureCategory.RECONCILIATION_REQUIRED, "supervisor_state_unavailable"),
+    }
+    return failure[0] if failure in allowed else None
 def _project_policy_from_payload(value: Any) -> ProjectPolicy:
     """Parse current and pre-provider-factory project policy payloads."""
     if (not isinstance(value, dict) or set(value) not in (
@@ -101,6 +220,14 @@ def _execution_plan_matches_document(stored: bytes, plan: ExecutionPlan) -> bool
         supplied_project = supplied_payload.get("project")
         if not isinstance(stored_project, dict) or not isinstance(supplied_project, dict):
             return False
+        stored_retry = stored_payload.get("retry")
+        supplied_retry = supplied_payload.get("retry")
+        if not isinstance(stored_retry, dict) or not isinstance(supplied_retry, dict):
+            return False
+        if "max_source_corrected_retries" not in stored_retry:
+            if supplied_retry.get("max_source_corrected_retries") != 0:
+                return False
+            supplied_retry.pop("max_source_corrected_retries")
         if "provider_factory" not in stored_project:
             if (supplied_project.get("provider_factory") !=
                     "runpod_experiments.provider_factory:default_provider_factory" or
@@ -666,6 +793,165 @@ class ExecutionStore:
             (sequence, entity_type, entity_id, event_type, created_epoch,
              previous_sha256, payload_bytes, payload_sha256, event_sha256))
 
+    def _verify_extra_retry_reservation(
+        self, db: sqlite3.Connection, plan: ExecutionPlan, attempt: AttemptPlan,
+    ) -> None:
+        """Admit an extra ordinal only from the typed proof for its prior attempt."""
+        if attempt.attempt_number <= plan.retry.max_attempts:
+            return
+        extra = attempt.attempt_number - plan.retry.max_attempts
+        if extra > (plan.retry.max_precreate_retries +
+                    plan.retry.max_source_corrected_retries):
+            raise ExecutionError(FailureCategory.CONFIGURATION, "retry_limit_exceeded")
+        rows = db.execute("""SELECT attempt_id,attempt_number,state,pod_id,create_claimed,
+            exposure_micro_usd,billing_complete,attempt_sha256 FROM execution_attempts
+            WHERE project_id=? AND job_id=? ORDER BY attempt_number""",
+            (plan.project.project_id, plan.job_id)).fetchall()
+        if (len(rows) != attempt.attempt_number - 1 or
+                any(row["attempt_number"] != index
+                    for index, row in enumerate(rows, start=1))):
+            raise ExecutionError(FailureCategory.CONFIGURATION,
+                                 "precreate_retry_attempt_sequence_invalid")
+        prior_precreate_retries = 0
+        prior_source_corrected_retries = 0
+        for extra_number in range(plan.retry.max_attempts + 1,
+                                  attempt.attempt_number):
+            previous = rows[extra_number - 2]
+            retry_proofs = db.execute("""SELECT event_type FROM execution_events
+                WHERE entity_type='attempt_retry' AND entity_id=? AND event_type IN (
+                    'failure_recorded','source_corrected_failure_recorded')
+                ORDER BY sequence""", (previous["attempt_id"],)).fetchall()
+            if len(retry_proofs) != 1:
+                raise ExecutionError(FailureCategory.CONFIGURATION,
+                                     "retry_extra_history_invalid")
+            if retry_proofs[0]["event_type"] == "failure_recorded":
+                prior_precreate_retries += 1
+            else:
+                prior_source_corrected_retries += 1
+        prior = rows[-1] if rows else None
+        if prior is None or prior["attempt_number"] != attempt.attempt_number - 1:
+            raise ExecutionError(FailureCategory.CONFIGURATION,
+                                 "retry_prior_attempt_not_terminal")
+        lifecycle = db.execute("""SELECT event_type FROM execution_events
+            WHERE entity_type='attempt' AND entity_id=? ORDER BY sequence""",
+            (prior["attempt_id"],)).fetchall()
+        lifecycle_types = [item["event_type"] for item in lifecycle]
+        if prior["create_claimed"] == 0:
+            if (prior["state"] != "cancelled" or prior["pod_id"] is not None or
+                    prior["exposure_micro_usd"] != 0 or prior["billing_complete"] != 1 or
+                    not lifecycle_types or lifecycle_types[-1] != "cancelled_before_create" or
+                    lifecycle_types.count("cancelled_before_create") != 1 or
+                    "create_claimed" in lifecycle_types or "pod_bound" in lifecycle_types):
+                raise ExecutionError(FailureCategory.CONFIGURATION,
+                                     "precreate_retry_lifecycle_invalid")
+            proof_type = "failure_recorded"
+        else:
+            if (prior["state"] != "terminated" or prior["pod_id"] is None or
+                    "create_claimed" not in lifecycle_types or
+                    lifecycle_types.count("terminated") != 1):
+                raise ExecutionError(FailureCategory.CONFIGURATION,
+                                     "source_corrected_retry_lifecycle_invalid")
+            proof_type = "source_corrected_failure_recorded"
+        if (proof_type == "failure_recorded" and
+                prior_precreate_retries >= plan.retry.max_precreate_retries):
+            raise ExecutionError(FailureCategory.CONFIGURATION,
+                                 "precreate_retry_limit_exceeded")
+        if (proof_type == "source_corrected_failure_recorded" and
+                prior_source_corrected_retries >=
+                plan.retry.max_source_corrected_retries):
+            raise ExecutionError(FailureCategory.CONFIGURATION,
+                                 "source_corrected_retry_limit_exceeded")
+        proof_rows = db.execute("""SELECT sequence,payload FROM execution_events
+            WHERE entity_type='attempt_retry' AND entity_id=? AND event_type=?
+            ORDER BY sequence""", (prior["attempt_id"], proof_type)).fetchall()
+        if len(proof_rows) != 1:
+            raise ExecutionError(FailureCategory.CONFIGURATION,
+                                 "precreate_retry_evidence_missing" if proof_type ==
+                                 "failure_recorded" else "source_corrected_retry_evidence_missing")
+        try:
+            proof = strict_json_loads(bytes(proof_rows[0]["payload"]))
+        except (TypeError, ValueError):
+            raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
+                                 "precreate_retry_evidence_malformed" if proof_type ==
+                                 "failure_recorded" else "source_corrected_retry_evidence_malformed") from None
+        if prior["create_claimed"] == 0:
+            expected_binding = _precreate_retry_binding(
+                plan.retry.max_attempts, plan.retry.max_precreate_retries,
+                plan.retry.precreate_retryable_error_codes)
+            required = {
+                "approval_id", "approval_scope_sha256", "attempt_number",
+                "attempt_sha256", "error_code", "evidence_sha256",
+                "failure_category", "retry_policy_sha256",
+            }
+            valid = (
+                isinstance(proof, dict) and set(proof) == required and
+                proof.get("approval_id") == plan.approval.approval_id and
+                proof.get("approval_scope_sha256") == sha256_bytes(
+                    encode_document("approval_scope", plan.approval)) and
+                proof.get("attempt_number") == prior["attempt_number"] and
+                proof.get("attempt_sha256") == prior["attempt_sha256"] and
+                proof.get("failure_category") == FailureCategory.RESOURCE_MISMATCH.value and
+                proof.get("error_code") in plan.retry.precreate_retryable_error_codes and
+                proof.get("retry_policy_sha256") == expected_binding and
+                isinstance(proof.get("evidence_sha256"), str) and
+                re.fullmatch(r"[0-9a-f]{64}", proof["evidence_sha256"]) is not None)
+        else:
+            required = {
+                "approval_id", "approval_scope_sha256", "attempt_number",
+                "attempt_sha256", "error_code", "evidence_sha256",
+                "failure_category", "prior_source_sha256", "retry_source_sha256",
+                "prior_transfer_manifest_sha256", "retry_transfer_manifest_sha256",
+                "retry_policy_sha256",
+            }
+            stage_rows = db.execute("""SELECT payload FROM execution_events
+                WHERE entity_type='stage' AND entity_id=? AND event_type='stage_event'
+                ORDER BY sequence""", (prior["attempt_id"],)).fetchall()
+            try:
+                stage_events = tuple(_stage_event_from_payload(
+                    strict_json_loads(bytes(item["payload"]))) for item in stage_rows)
+            except (ContractError, TypeError, ValueError):
+                raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
+                                     "retry_stage_evidence_malformed") from None
+            source_failure_category = _source_corrected_failure_category(stage_events)
+            prior_plan_row = db.execute("""SELECT p.document FROM execution_attempts a
+                JOIN execution_plans p ON p.plan_sha256=a.plan_sha256
+                WHERE a.attempt_id=? AND a.project_id=?""",
+                (prior["attempt_id"], self.project_id)).fetchone()
+            try:
+                prior_plan = decode_document(bytes(prior_plan_row["document"]),
+                                             expected_kind="execution_plan")
+                prior_source = prior_plan["source_sha256"]
+            except (ContractError, KeyError, TypeError, ValueError):
+                raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
+                                     "retry_source_binding_malformed") from None
+            valid = (
+                isinstance(proof, dict) and set(proof) == required and
+                proof.get("approval_id") == plan.approval.approval_id and
+                proof.get("approval_scope_sha256") == sha256_bytes(
+                    encode_document("approval_scope", plan.approval)) and
+                proof.get("attempt_number") == prior["attempt_number"] and
+                proof.get("attempt_sha256") == prior["attempt_sha256"] and
+                proof.get("error_code") == "source_corrected_workload_failure" and
+                source_failure_category is not None and
+                proof.get("failure_category") == source_failure_category.value and
+                proof.get("prior_source_sha256") == prior_source and
+                proof.get("retry_source_sha256") == plan.source_sha256 and
+                prior_source != plan.source_sha256 and
+                _source_corrected_retry_policy_compatible(prior_plan, plan) and
+                _source_corrected_transfer_compatible(prior_plan, plan) and
+                proof.get("prior_transfer_manifest_sha256") ==
+                _source_corrected_transfer_sha256(prior_plan) and
+                proof.get("retry_transfer_manifest_sha256") ==
+                _source_corrected_transfer_sha256(plan) and
+                proof.get("retry_policy_sha256") == _source_corrected_retry_binding(plan) and
+                isinstance(proof.get("evidence_sha256"), str) and
+                re.fullmatch(r"[0-9a-f]{64}", proof["evidence_sha256"]) is not None)
+        if not valid:
+            raise ExecutionError(
+                FailureCategory.CONFIGURATION,
+                "precreate_retry_evidence_mismatch" if proof_type == "failure_recorded"
+                else "source_corrected_retry_evidence_mismatch")
+
     def reserve_attempt(self, plan: ExecutionPlan, attempt: AttemptPlan, pod_name: str,
                         *, admission_group: AdmissionGroupScope | None = None) -> int:
         """Atomically persist provenance, a slot, cost exposure and optional parent admission."""
@@ -728,6 +1014,10 @@ class ExecutionStore:
         scope_hash = sha256_bytes(scope_document)
         policy_hash = sha256_bytes(policy_document)
         plan_hash = sha256_bytes(plan_document)
+        if (attempt.attempt_number > plan.retry.max_attempts and
+                not self.verify_event_chain()):
+            raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
+                                 "event_chain_invalid")
 
         with self._transaction() as db:
             db.execute("""INSERT OR IGNORE INTO execution_approvals(
@@ -829,6 +1119,7 @@ class ExecutionStore:
                                      (plan_hash,)).fetchone()
             if stored_plan is None or bytes(stored_plan["document"]) != plan_document:
                 raise ExecutionError(FailureCategory.INTERNAL, "plan_digest_collision")
+            self._verify_extra_retry_reservation(db, plan, attempt)
 
             duplicate = db.execute("""SELECT attempt_sha256,attempt_document,pod_name,
                 exposure_micro_usd FROM execution_attempts WHERE attempt_id=?""",
@@ -1142,6 +1433,232 @@ class ExecutionStore:
             if changed != 1:
                 raise ExecutionError(FailureCategory.AMBIGUOUS_OPERATION, "create_may_have_been_sent")
             self._append_event(db, "attempt", attempt_id, "cancelled_before_create", now, {})
+
+    def record_precreate_failure(
+        self, attempt_id: str, error_code: str, *,
+        failure_category: FailureCategory, evidence_sha256: str,
+        plan: ExecutionPlan | None = None,
+    ) -> None:
+        """Record an allowlisted pre-create failure for a bounded later reservation.
+
+        The event is separate from the lifecycle projection. It never turns an
+        ambiguous or claimed create into a retryable failure.
+        """
+        if (not isinstance(error_code, str) or
+                re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", error_code) is None or
+                failure_category is not FailureCategory.RESOURCE_MISMATCH or
+                not isinstance(evidence_sha256, str) or
+                re.fullmatch(r"[0-9a-f]{64}", evidence_sha256) is None):
+            raise ExecutionError(FailureCategory.CONFIGURATION,
+                                 "precreate_retry_failure_invalid")
+        if not self.verify_event_chain():
+            raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
+                                 "event_chain_invalid")
+        self.verify_attempt_lifecycle_projection(attempt_id)
+        with closing(self._connect()) as db:
+            row = db.execute("""SELECT a.project_id,a.job_id,a.approval_id,a.attempt_number,
+                a.attempt_sha256,a.plan_sha256,a.state,a.create_claimed,a.pod_id,
+                a.exposure_micro_usd,a.billing_complete,p.document,s.scope_sha256,
+                s.policy_sha256 FROM execution_attempts a
+                JOIN execution_plans p ON p.plan_sha256=a.plan_sha256
+                JOIN execution_approvals s ON s.project_id=a.project_id
+                  AND s.approval_id=a.approval_id
+                WHERE a.attempt_id=? AND a.project_id=?""",
+                (attempt_id, self.project_id)).fetchone()
+        if row is None:
+            raise ExecutionError(FailureCategory.CONFIGURATION, "unknown_attempt")
+        if plan is None:
+            try:
+                stored_plan = decode_document(bytes(row["document"]),
+                                              expected_kind="execution_plan")
+                retry = stored_plan.get("retry")
+                max_attempts = retry.get("max_attempts") if isinstance(retry, dict) else None
+                max_precreate = retry.get("max_precreate_retries", 0) if isinstance(retry, dict) else None
+                codes = retry.get("precreate_retryable_error_codes", []) if isinstance(retry, dict) else None
+            except (ContractError, TypeError, ValueError, AttributeError):
+                raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
+                                     "precreate_retry_plan_malformed") from None
+            approval_scope_sha256 = row["scope_sha256"]
+        else:
+            if (not isinstance(plan, ExecutionPlan) or
+                    plan.job_id != row["job_id"] or
+                    plan.project.project_id != row["project_id"] or
+                    plan.approval.approval_id != row["approval_id"]):
+                raise ExecutionError(FailureCategory.AUTHORIZATION,
+                                     "precreate_retry_plan_scope_mismatch")
+            max_attempts = plan.retry.max_attempts
+            max_precreate = plan.retry.max_precreate_retries
+            codes = list(plan.retry.precreate_retryable_error_codes)
+            approval_scope_sha256 = sha256_bytes(encode_document("approval_scope", plan.approval))
+        if (type(max_attempts) is not int or type(max_precreate) is not int or
+                not isinstance(codes, (list, tuple)) or
+                max_precreate < 1 or error_code not in codes or
+                row["scope_sha256"] != approval_scope_sha256 or
+                plan is not None and row["policy_sha256"] != plan.approval.project_policy_sha256):
+            raise ExecutionError(FailureCategory.CONFIGURATION,
+                                 "precreate_retry_not_approved_by_plan")
+        if plan is not None:
+            plan_document = encode_document("execution_plan", plan)
+            plan_hash = sha256_bytes(plan_document)
+        else:
+            plan_hash = row["plan_sha256"]
+        retry_binding = _precreate_retry_binding(max_attempts, max_precreate, codes)
+        payload = {
+            "approval_id": row["approval_id"],
+            "approval_scope_sha256": approval_scope_sha256,
+            "attempt_number": row["attempt_number"],
+            "attempt_sha256": row["attempt_sha256"],
+            "error_code": error_code,
+            "evidence_sha256": evidence_sha256,
+            "failure_category": failure_category.value,
+            "retry_policy_sha256": retry_binding,
+        }
+        now = self._now()
+        with self._transaction() as db:
+            current = db.execute("""SELECT state,create_claimed,pod_id,exposure_micro_usd,
+                billing_complete,attempt_sha256,job_id,approval_id,attempt_number
+                FROM execution_attempts WHERE attempt_id=? AND project_id=?""",
+                (attempt_id, self.project_id)).fetchone()
+            if (current is None or current["attempt_sha256"] != row["attempt_sha256"] or
+                    current["job_id"] != row["job_id"] or
+                    current["approval_id"] != row["approval_id"] or
+                    current["attempt_number"] != row["attempt_number"] or
+                    current["create_claimed"] != 0 or current["pod_id"] is not None or
+                    current["state"] not in ("reserved", "cancelled") or
+                    current["state"] == "cancelled" and
+                    (current["exposure_micro_usd"] != 0 or current["billing_complete"] != 1)):
+                raise ExecutionError(FailureCategory.AMBIGUOUS_OPERATION,
+                                     "precreate_retry_attempt_not_safe")
+            prior = db.execute("""SELECT sequence,payload FROM execution_events
+                WHERE entity_type='attempt_retry' AND entity_id=? AND event_type='failure_recorded'
+                ORDER BY sequence""", (attempt_id,)).fetchall()
+            if prior:
+                if len(prior) == 1 and strict_json_loads(bytes(prior[0]["payload"])) == payload:
+                    return
+                raise ExecutionError(FailureCategory.CONFIGURATION,
+                                     "precreate_retry_evidence_conflict")
+            scope = db.execute("""SELECT scope_sha256 FROM execution_approvals
+                WHERE project_id=? AND approval_id=?""",
+                (row["project_id"], row["approval_id"])).fetchone()
+            if scope is None or scope["scope_sha256"] != approval_scope_sha256:
+                raise ExecutionError(FailureCategory.AUTHORIZATION,
+                                     "precreate_retry_approval_changed")
+            if plan is not None:
+                db.execute("""INSERT OR IGNORE INTO execution_plans(
+                    plan_sha256,project_id,job_id,document) VALUES (?,?,?,?)""",
+                    (plan_hash, row["project_id"], row["job_id"], plan_document))
+                stored = db.execute("SELECT document FROM execution_plans WHERE plan_sha256=?",
+                                    (plan_hash,)).fetchone()
+                if stored is None or bytes(stored["document"]) != plan_document:
+                    raise ExecutionError(FailureCategory.INTERNAL, "plan_digest_collision")
+            self._append_event(db, "attempt_retry", attempt_id, "failure_recorded", now, payload)
+
+    def record_source_corrected_failure(
+        self, attempt_id: str, plan: ExecutionPlan, evidence_sha256: str,
+    ) -> None:
+        """Record one terminal workload failure before a source-corrected retry.
+
+        The consumer supplies a digest of its reviewed evidence that the failed
+        attempt produced no accepted scientific result and that the retry uses a
+        corrected source. The store independently checks the source change,
+        approval identity, failed workload stages, and confirmed termination.
+        """
+        if (not isinstance(plan, ExecutionPlan) or
+                plan.retry.max_source_corrected_retries < 1 or
+                not isinstance(evidence_sha256, str) or
+                re.fullmatch(r"[0-9a-f]{64}", evidence_sha256) is None):
+            raise ExecutionError(FailureCategory.CONFIGURATION,
+                                 "source_corrected_retry_proof_invalid")
+        self.verify_attempt_lifecycle_projection(attempt_id)
+        stage_events = self.get_stage_events(attempt_id)
+        failure_category = _source_corrected_failure_category(stage_events)
+        if failure_category is None:
+            raise ExecutionError(FailureCategory.CONFIGURATION,
+                                 "source_corrected_retry_workload_not_eligible")
+        scope_bytes = encode_document("approval_scope", plan.approval)
+        policy_bytes = encode_document("project_policy", plan.project)
+        scope_sha256 = sha256_bytes(scope_bytes)
+        policy_sha256 = sha256_bytes(policy_bytes)
+        retry_sha256 = _source_corrected_retry_binding(plan)
+        now = self._now()
+        with self._transaction() as db:
+            row = db.execute("""SELECT a.project_id,a.job_id,a.approval_id,a.attempt_number,
+                a.attempt_sha256,a.plan_sha256,a.state,a.create_claimed,a.pod_id,
+                a.terminated_epoch,p.document,s.scope_sha256,s.policy_sha256
+                FROM execution_attempts a
+                JOIN execution_plans p ON p.plan_sha256=a.plan_sha256
+                JOIN execution_approvals s ON s.project_id=a.project_id
+                  AND s.approval_id=a.approval_id
+                WHERE a.attempt_id=? AND a.project_id=?""",
+                (attempt_id, self.project_id)).fetchone()
+            if row is None:
+                raise ExecutionError(FailureCategory.CONFIGURATION, "unknown_attempt")
+            try:
+                prior_plan = decode_document(bytes(row["document"]),
+                                             expected_kind="execution_plan")
+                prior_source = prior_plan["source_sha256"]
+            except (ContractError, KeyError, TypeError, ValueError):
+                raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
+                                     "retry_source_binding_malformed") from None
+            if (row["project_id"] != plan.project.project_id or
+                    row["job_id"] != plan.job_id or
+                    row["approval_id"] != plan.approval.approval_id or
+                    row["scope_sha256"] != scope_sha256 or
+                    row["policy_sha256"] != policy_sha256 or
+                    row["state"] != "terminated" or row["create_claimed"] != 1 or
+                    row["pod_id"] is None or row["terminated_epoch"] is None or
+                    prior_source == plan.source_sha256 or
+                    not _source_corrected_retry_policy_compatible(prior_plan, plan) or
+                    not _source_corrected_transfer_compatible(prior_plan, plan)):
+                raise ExecutionError(FailureCategory.CONFIGURATION,
+                                     "source_corrected_retry_scope_mismatch")
+            payload = {
+                "approval_id": row["approval_id"],
+                "approval_scope_sha256": scope_sha256,
+                "attempt_number": row["attempt_number"],
+                "attempt_sha256": row["attempt_sha256"],
+                "error_code": "source_corrected_workload_failure",
+                "evidence_sha256": evidence_sha256,
+                "failure_category": failure_category.value,
+                "prior_source_sha256": prior_source,
+                "retry_source_sha256": plan.source_sha256,
+                "prior_transfer_manifest_sha256":
+                    _source_corrected_transfer_sha256(prior_plan),
+                "retry_transfer_manifest_sha256":
+                    _source_corrected_transfer_sha256(plan),
+                "retry_policy_sha256": retry_sha256,
+            }
+            existing = db.execute("""SELECT payload FROM execution_events
+                WHERE entity_type='attempt_retry' AND entity_id=?
+                  AND event_type='source_corrected_failure_recorded'
+                ORDER BY sequence""", (attempt_id,)).fetchall()
+            if existing:
+                if (len(existing) == 1 and
+                        strict_json_loads(bytes(existing[0]["payload"])) == payload):
+                    return
+                raise ExecutionError(FailureCategory.CONFIGURATION,
+                                     "source_corrected_retry_evidence_conflict")
+            count = db.execute("""SELECT COUNT(*) FROM execution_events e
+                JOIN execution_attempts a ON a.attempt_id=e.entity_id
+                WHERE e.entity_type='attempt_retry' AND
+                  e.event_type='source_corrected_failure_recorded' AND
+                  a.project_id=? AND a.job_id=?""",
+                (plan.project.project_id, plan.job_id)).fetchone()[0]
+            if count >= plan.retry.max_source_corrected_retries:
+                raise ExecutionError(FailureCategory.CONFIGURATION,
+                                     "source_corrected_retry_limit_exceeded")
+            current = db.execute("""SELECT attempt_sha256,state,create_claimed,pod_id,
+                terminated_epoch FROM execution_attempts
+                WHERE attempt_id=? AND project_id=?""",
+                (attempt_id, self.project_id)).fetchone()
+            if (current is None or current["attempt_sha256"] != row["attempt_sha256"] or
+                    current["state"] != "terminated" or current["create_claimed"] != 1 or
+                    current["pod_id"] != row["pod_id"] or
+                    current["terminated_epoch"] != row["terminated_epoch"]):
+                raise ExecutionError(FailureCategory.AMBIGUOUS_OPERATION,
+                                     "source_corrected_retry_attempt_changed")
+            self._append_event(db, "attempt_retry", attempt_id,
+                               "source_corrected_failure_recorded", now, payload)
 
     def record_billing_observation(self, observation: BillingObservation) -> None:
         if not isinstance(observation, BillingObservation):

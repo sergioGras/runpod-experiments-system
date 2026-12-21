@@ -6,9 +6,10 @@ import os
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from runpod_experiments.contracts import (
-    AttemptPlan, ManifestFile, PodProvisioningSpec, QuoteObservation,
+    AttemptPlan, FailureCategory, ManifestFile, PodProvisioningSpec, QuoteObservation,
     ResourceKind, ResourceProfile, StageStatus, TransferDirection,
     TransferManifest, encode_document, sha256_bytes,
 )
@@ -16,6 +17,7 @@ from runpod_experiments.create_spec import pod_create_request_sha256
 from runpod_experiments.errors import ExecutionError
 from runpod_experiments.gpu_probe import GPUProbeTransportError
 from runpod_experiments.gpu_runtime import parse_nvidia_smi
+from runpod_experiments.provider import ProviderAdapter
 from runpod_experiments.runpod import ProviderError
 from runpod_experiments.state_config import StateStoreConfig
 from runpod_experiments.store_transport import (
@@ -23,7 +25,7 @@ from runpod_experiments.store_transport import (
 )
 from runpod_experiments.serial_engine import SerialExecutionEngine
 from runpod_experiments.serial_engine import AttemptWorkload
-from runpod_experiments.supervision import StoreCleanupMonitor
+from runpod_experiments.supervision import StoreCleanupMonitor, run_supervisor
 from runpod_experiments.supervisor_process import launch_execution_store
 
 from tests.test_execution_store import ZERO, ONE, plan_for
@@ -112,12 +114,126 @@ class GPUSupervisionTests(unittest.TestCase):
             "ssh": {"direct": {"host": "gpu.example", "port": 22, "username": "root"}},
         })
 
-    def make_monitor(self, probe):
+    def make_monitor(self, probe, **options):
         return StoreCleanupMonitor(
             self.provider, self.store, self.attempt.attempt_id,
             self.plan.project.project_id, clock=lambda: self.now,
             gpu_ssh_key_file=self.key_file, gpu_known_hosts=self.known_hosts,
-            gpu_probe=probe, supervisor_directory=self.supervisor_dir)
+            gpu_probe=probe, supervisor_directory=self.supervisor_dir, **options)
+
+    def test_tofu_waits_for_exact_endpoint_and_survives_probe_retry_without_repining(self):
+        self.known_hosts.write_bytes(b"")
+        calls = []
+
+        def pin(endpoint, path, *, timeout_seconds):
+            self.assertEqual(endpoint.host, "gpu.example")
+            self.assertLessEqual(timeout_seconds, 8)
+            calls.append("pin")
+            path.write_bytes(b"gpu.example ssh-ed25519 fixture\n")
+            return sha256_bytes(path.read_bytes())
+
+        def probe(*args, **kwargs):
+            calls.append("probe")
+            raise GPUProbeTransportError("gpu_probe_timeout")
+
+        monitor = self.make_monitor(probe, gpu_host_key_tofu=True, gpu_host_key_pinner=pin)
+        details = self.provider.detail.pop("ssh")
+        monitor.observe()
+        self.assertEqual(monitor.gpu_runtime_error_code, "provider_not_ready")
+        self.assertEqual(calls, [])
+        self.provider.detail["ssh"] = details
+        monitor.observe()
+        self.assertEqual(calls, ["pin", "probe"])
+        monitor.observe()
+        self.assertEqual(calls, ["pin", "probe", "probe"])
+        self.known_hosts.write_bytes(b"")
+        self.assertEqual(monitor.observe(), "delete_requested")
+        self.assertEqual(monitor.gpu_runtime_error_code, "gpu_host_key_changed")
+        self.assertEqual(self.provider.delete_calls, ["pod-gpu-1"])
+        self.assertEqual(calls, ["pin", "probe", "probe"])
+
+    def test_last_host_key_scan_diagnostic_survives_deadline_and_supervisor_restart(self):
+        self.known_hosts.write_bytes(b"")
+
+        def timed_out_scan(*_args, **_kwargs):
+            raise GPUProbeTransportError("gpu_host_key_scan_timeout")
+
+        deadline = self.now + 900
+        first = self.make_monitor(
+            self.valid_probe, gpu_host_key_tofu=True,
+            gpu_host_key_pinner=timed_out_scan)
+        first_state = run_supervisor(
+            first, self.supervisor_dir, deadline, max_polls=1,
+            clock=lambda: self.now, monotonic=lambda: 100,
+            sleep=lambda _delay: None)
+        self.assertEqual(first_state["gpu_runtime_last_error_code"],
+                         "gpu_host_key_scan_timeout")
+        self.assertEqual(first_state["gpu_runtime_last_error_phase"], "host_key_scan")
+
+        self.now += 300
+        restarted = self.make_monitor(
+            self.valid_probe, gpu_host_key_tofu=True,
+            gpu_host_key_pinner=timed_out_scan)
+        final_state = run_supervisor(
+            restarted, self.supervisor_dir, deadline, max_polls=1,
+            clock=lambda: self.now, monotonic=lambda: 400,
+            sleep=lambda _delay: None)
+        self.assertEqual(final_state["gpu_runtime_error_code"],
+                         "gpu_attestation_deadline")
+        self.assertEqual(final_state["gpu_runtime_last_error_code"],
+                         "gpu_host_key_scan_timeout")
+        self.assertEqual(final_state["gpu_runtime_last_error_phase"], "host_key_scan")
+        persisted = json.loads(
+            (self.supervisor_dir / "supervisor.json").read_text(encoding="utf-8"))
+        self.assertEqual(persisted["gpu_runtime_last_error_code"],
+                         "gpu_host_key_scan_timeout")
+        self.assertEqual(persisted["gpu_runtime_last_error_phase"], "host_key_scan")
+
+    def test_startup_diagnostics_follow_real_provider_adapter_phases(self):
+        self.known_hosts.write_bytes(b"")
+        pin_allowed = False
+
+        def pin(_endpoint, path, *, timeout_seconds):
+            if not pin_allowed:
+                raise GPUProbeTransportError("gpu_host_key_scan_timeout")
+            path.write_bytes(b"gpu.example ssh-ed25519 fixture\n")
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        def unavailable_probe(*_args, **_kwargs):
+            raise GPUProbeTransportError("gpu_probe_timeout")
+
+        monitor = self.make_monitor(
+            unavailable_probe, gpu_host_key_tofu=True, gpu_host_key_pinner=pin)
+        self.assertIsInstance(monitor._provider, ProviderAdapter)
+
+        endpoint = self.provider.detail.pop("ssh")
+        monitor.observe()
+        self.assertEqual(monitor.gpu_runtime_last_error_phase, "provider_endpoint")
+        self.assertEqual(monitor.gpu_runtime_last_error_code,
+                         "direct_ssh_endpoint_unavailable")
+
+        self.provider.detail["ssh"] = endpoint
+        monitor.observe()
+        self.assertEqual(monitor.gpu_runtime_last_error_phase, "host_key_scan")
+        self.assertEqual(monitor.gpu_runtime_last_error_code,
+                         "gpu_host_key_scan_timeout")
+
+        pin_allowed = True
+        monitor.observe()
+        self.assertEqual(monitor.gpu_runtime_last_error_phase, "strict_ssh_probe")
+        self.assertEqual(monitor.gpu_runtime_last_error_code, "gpu_probe_timeout")
+
+    def test_tofu_does_not_scan_a_mismatched_gpu(self):
+        self.known_hosts.write_bytes(b"")
+        self.provider.detail["dataCenterId"] = "EU-WRONG-1"
+        def unexpected(*_args, **_kwargs):
+            self.fail("A wrong resource cannot reach host-key pinning or the probe")
+
+        monitor = self.make_monitor(unexpected, gpu_host_key_tofu=True,
+                                    gpu_host_key_pinner=unexpected)
+        self.assertEqual(monitor.observe(), "delete_requested")
+        self.assertEqual(self.provider.delete_calls, ["pod-gpu-1"])
+        self.assertEqual(self.known_hosts.read_bytes(), b"")
 
     def valid_probe(self, *args, **kwargs):
         observation = parse_nvidia_smi(
@@ -174,6 +290,8 @@ class GPUSupervisionTests(unittest.TestCase):
 
     def test_detached_launcher_passes_gpu_file_paths_without_reading_key_contents(self):
         captured = {}
+        scanner = self.root / "ssh-keyscan.exe"
+        scanner.write_bytes(b"synthetic executable placeholder")
 
         def popen(argv, **kwargs):
             captured.update(argv=argv, kwargs=kwargs)
@@ -183,14 +301,50 @@ class GPUSupervisionTests(unittest.TestCase):
             self.state_config, self.attempt.attempt_id,
             self.plan.project.project_id, self.supervisor_dir,
             gpu_ssh_key_file=self.key_file, gpu_known_hosts=self.known_hosts,
+            gpu_host_key_tofu=True, reserve_cleanup_window=True,
+            gpu_host_key_scan_executable=scanner, gpu_host_key_scan_quiet=True,
             popen=popen)
         command = " ".join(captured["argv"])
         self.assertIn("--gpu-ssh-key-file", command)
         self.assertIn(os.fspath(self.key_file), command)
         self.assertIn("--gpu-known-hosts", command)
+        self.assertIn("--gpu-host-key-tofu", command)
+        self.assertIn("--gpu-host-key-scan-executable", command)
+        self.assertIn(os.fspath(scanner), command)
+        self.assertIn("--gpu-host-key-scan-quiet", command)
+        self.assertIn("--reserve-cleanup-window", command)
         self.assertIn(os.fspath(self.known_hosts), command)
         self.assertNotIn("synthetic-key-fixture", command)
         self.assertNotIn("ssh-ed25519 AAAA", command)
+
+    def test_detached_launcher_keeps_explicit_scanner_quiet_mode_opt_in(self):
+        captured = {}
+        scanner = self.root / "ssh-keyscan.exe"
+        scanner.write_bytes(b"synthetic executable placeholder")
+
+        def popen(argv, **kwargs):
+            captured.update(argv=argv, kwargs=kwargs)
+            return object()
+
+        launch_execution_store(
+            self.state_config, self.attempt.attempt_id,
+            self.plan.project.project_id, self.supervisor_dir,
+            gpu_ssh_key_file=self.key_file, gpu_known_hosts=self.known_hosts,
+            gpu_host_key_tofu=True, gpu_host_key_scan_executable=scanner,
+            gpu_host_key_scan_quiet=False, popen=popen)
+        self.assertIn("--gpu-host-key-scan-executable", captured["argv"])
+        self.assertNotIn("--gpu-host-key-scan-quiet", captured["argv"])
+
+    def test_reserved_cleanup_window_stops_before_outer_deadline(self):
+        monitor = self.make_monitor(self.valid_probe)
+        work_deadline = self.now - 1
+        state = run_supervisor(monitor, self.supervisor_dir, self.now + 900,
+                               work_deadline_epoch=work_deadline, max_polls=1,
+                               clock=lambda: self.now, monotonic=lambda: 100,
+                               sleep=lambda _delay: None)
+        self.assertTrue(state["stopping"])
+        self.assertEqual(self.provider.delete_calls, ["pod-gpu-1"])
+        self.assertEqual(state["stop_reason"], "reserved_cleanup_window")
 
     def test_changed_known_hosts_policy_blocks_ssh_and_stops_attempt(self):
         self.assertEqual(self.make_monitor(self.valid_probe).observe(), "active")
@@ -240,21 +394,37 @@ class GPUSupervisionTests(unittest.TestCase):
         key_file = case_root / "id_ed25519"
         key_file.write_bytes(b"synthetic-key-fixture")
         known_hosts = case_root / "known_hosts"
-        known_hosts.write_bytes(self.known_hosts.read_bytes())
+        known_hosts.write_bytes(b"")
         artifact_directory = case_root / "artifacts"
+        scanner = case_root / "ssh-keyscan.exe"
+        scanner.write_bytes(b"synthetic executable placeholder")
         upload_started = []
         controller_errors = []
         supervisor_launches = []
         owner = self
 
+        def pin(endpoint, path, *, timeout_seconds):
+            self.assertEqual(path.read_bytes(), b"")
+            self.assertEqual(endpoint.host, "gpu.example")
+            path.write_bytes(self.known_hosts.read_bytes())
+            return sha256_bytes(path.read_bytes())
+
         def supervisor_launcher(_config, attempt_id, project_id, directory, *,
-                                gpu_ssh_key_file, gpu_known_hosts):
-            supervisor_launches.append((gpu_ssh_key_file, gpu_known_hosts))
+                                gpu_ssh_key_file, gpu_known_hosts, gpu_host_key_tofu=False,
+                                gpu_host_key_scan_executable=None,
+                                gpu_host_key_scan_quiet=False,
+                                reserve_cleanup_window=False):
+            supervisor_launches.append((gpu_ssh_key_file, gpu_known_hosts,
+                                        gpu_host_key_tofu,
+                                        gpu_host_key_scan_executable,
+                                        gpu_host_key_scan_quiet,
+                                        reserve_cleanup_window))
             launch_number = len(supervisor_launches)
             monitor = StoreCleanupMonitor(
                 provider, store, attempt_id, project_id, clock=lambda: self.now,
                 gpu_ssh_key_file=gpu_ssh_key_file, gpu_known_hosts=gpu_known_hosts,
-                gpu_probe=self.valid_probe, supervisor_directory=directory)
+                gpu_probe=self.valid_probe, supervisor_directory=directory,
+                gpu_host_key_tofu=gpu_host_key_tofu, gpu_host_key_pinner=pin)
 
             class Supervisor:
                 pid = 321
@@ -330,7 +500,8 @@ class GPUSupervisionTests(unittest.TestCase):
             clock=lambda: self.now, sleep=lambda duration: time.sleep(min(duration, 0.002)))
         workload = AttemptWorkload(
             source_root, key_file, known_hosts, "/work", "worker.py", (), 30,
-            ("result.json",), artifact_directory)
+            ("result.json",), artifact_directory, gpu_host_key_tofu=True,
+            gpu_host_key_scan_executable=scanner, gpu_host_key_scan_quiet=True)
         result = engine.run_attempt(
             plan, attempt.attempt_id, workload,
             local_public_key_path=key_file, cleanup_timeout_seconds=5)
@@ -338,8 +509,12 @@ class GPUSupervisionTests(unittest.TestCase):
                         f"attempt={store.get_attempt(attempt.attempt_id)}; "
                         f"controller_errors={controller_errors}")
         self.assertEqual(len(supervisor_launches), 2)
-        self.assertEqual(supervisor_launches[1], (key_file, known_hosts))
+        self.assertEqual(supervisor_launches[1],
+                         (key_file, known_hosts, True, scanner, True, False))
         self.assertEqual(result.pod_id, "pod-gpu-engine")
+        stages = [event.stage for event in result.stage_events
+                  if event.status is StageStatus.SUCCEEDED]
+        self.assertLess(stages.index("gpu_host_key_pinned"), stages.index("upload"))
         self.assertEqual(store.get_attempt(attempt.attempt_id)["state"], "terminated")
         self.assertEqual(result.outcome.operational_status.value, "succeeded")
         self.assertEqual(result.outcome.cleanup_status.value, "confirmed",
@@ -361,6 +536,58 @@ class GPUSupervisionTests(unittest.TestCase):
                   if event.stage == "gpu_runtime_attestation"][-1]
         self.assertEqual(failed.status, StageStatus.FAILED)
         self.assertEqual(failed.error_code, "gpu_vram_below_profile")
+
+    def test_pod_ended_before_gpu_attestation_is_recorded_as_retryable_transient(self):
+        self.provider.detail["status"] = "TERMINATED"
+        monitor = self.make_monitor(self.valid_probe)
+
+        self.assertEqual(monitor.observe(), "confirming_absence")
+        failures = [event for event in self.store.get_stage_events(self.attempt.attempt_id)
+                    if event.stage == "gpu_runtime_attestation"]
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0].status, StageStatus.FAILED)
+        self.assertEqual(failures[0].failure_category, FailureCategory.TRANSIENT_READ)
+        self.assertEqual(failures[0].error_code, "gpu_pod_ended_before_attestation")
+        self.assertEqual(monitor.gpu_runtime_status, "rejected")
+        self.assertEqual(self.provider.delete_calls, [])
+
+        self.assertEqual(monitor.observe(), "confirming_absence")
+        self.assertEqual(monitor.observe(), "terminated")
+        self.assertEqual(self.store.get_attempt(self.attempt.attempt_id)["state"], "terminated")
+        failures = [event for event in self.store.get_stage_events(self.attempt.attempt_id)
+                    if event.stage == "gpu_runtime_attestation"]
+        self.assertEqual(len(failures), 1)
+
+    def test_owner_stop_before_attestation_is_not_reclassified_as_transient(self):
+        self.provider.detail["status"] = "TERMINATED"
+        monitor = self.make_monitor(self.valid_probe)
+
+        self.assertEqual(monitor.observe(stop=True), "confirming_absence")
+        failures = [event for event in self.store.get_stage_events(self.attempt.attempt_id)
+                    if event.stage == "gpu_runtime_attestation"]
+        self.assertEqual(failures, [])
+
+    def test_wait_preserves_transient_gpu_failure_when_supervisor_exits(self):
+        engine = SerialExecutionEngine(self.provider, self.store, self.state_config)
+
+        def ended(*_args, **_kwargs):
+            self.store.append_stage_event(
+                self.attempt.attempt_id, "gpu_runtime_attestation", StageStatus.FAILED,
+                failure_category=FailureCategory.TRANSIENT_READ,
+                error_code="gpu_pod_ended_before_attestation")
+            raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
+                                 "supervisor_heartbeat_stale")
+
+        engine._check_supervisor = ended
+        with self.assertRaises(ExecutionError) as caught:
+            engine._wait_for_gpu_attestation(
+                process=None, directory=self.supervisor_dir,
+                attempt=self.store.get_attempt(self.attempt.attempt_id),
+                policy_sha256=self.store.project_policy_sha256_for_attempt(
+                    self.attempt.attempt_id),
+                known_hosts=self.known_hosts)
+        self.assertEqual(caught.exception.category, FailureCategory.TRANSIENT_READ)
+        self.assertEqual(caught.exception.code, "gpu_pod_ended_before_attestation")
 
     def test_probe_transport_waits_then_fails_at_durable_grace_deadline(self):
         def unavailable(*_args, **_kwargs):
@@ -408,6 +635,66 @@ class GPUSupervisionTests(unittest.TestCase):
         restarted = self.make_monitor(self.valid_probe)
         self.assertEqual(restarted.observe(), "delete_requested")
         self.assertEqual(self.provider.delete_calls, ["pod-gpu-1"])
+
+
+class SupervisorStateReadTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="supervisor-state-read-test-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "supervisor.json"
+        self.path.write_text('{"ready":true}', encoding="utf-8")
+
+    def test_state_reader_retries_one_transient_atomic_replace_gap(self):
+        real_lstat = self.path.lstat
+        calls = 0
+
+        def fail_once(_path):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise FileNotFoundError("synthetic replace gap")
+            return real_lstat()
+
+        with patch.object(type(self.path), "lstat", new=fail_once):
+            state = SerialExecutionEngine._read_state(self.path)
+
+        self.assertEqual(state, {"ready": True})
+        self.assertEqual(calls, 2)
+
+    def test_state_reader_remains_fail_closed_after_bounded_transient_errors(self):
+        calls = 0
+
+        def always_missing(_path):
+            nonlocal calls
+            calls += 1
+            raise FileNotFoundError("synthetic persistent absence")
+
+        with patch.object(type(self.path), "lstat", new=always_missing), \
+                patch("runpod_experiments.serial_engine.time.sleep"):
+            with self.assertRaises(ExecutionError) as caught:
+                SerialExecutionEngine._read_state(self.path)
+
+        self.assertEqual(caught.exception.category,
+                         FailureCategory.RECONCILIATION_REQUIRED)
+        self.assertEqual(caught.exception.code, "supervisor_state_unavailable")
+        self.assertEqual(calls, 3)
+
+    def test_state_reader_does_not_retry_malformed_json(self):
+        self.path.write_text("[]", encoding="utf-8")
+        calls = 0
+        real_lstat = self.path.lstat
+
+        def counted_lstat(_path):
+            nonlocal calls
+            calls += 1
+            return real_lstat()
+
+        with patch.object(type(self.path), "lstat", new=counted_lstat):
+            with self.assertRaises(ExecutionError) as caught:
+                SerialExecutionEngine._read_state(self.path)
+
+        self.assertEqual(caught.exception.code, "supervisor_state_malformed")
+        self.assertEqual(calls, 1)
 
 
 if __name__ == "__main__":

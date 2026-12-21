@@ -6,6 +6,7 @@ import subprocess
 import sys
 import ctypes
 import threading
+from functools import partial
 from pathlib import Path
 
 from runpod_experiments.attempts import AttemptLedger
@@ -21,6 +22,7 @@ from runpod_experiments.state_config import StateStoreConfig
 from runpod_experiments.supervision import (
     CleanupMonitor, StoreCleanupMonitor, run_supervisor,
 )
+from runpod_experiments.gpu_probe import pin_first_gpu_host_key
 
 
 def _launch(argv, directory, *, popen, stop_on_controller_exit=False):
@@ -50,6 +52,15 @@ def _bootstrap_argv(arguments, provider_factory_module_roots=()):
             json.dumps(list(provider_factory_module_roots)), package_parent, *arguments]
 
 
+def _gpu_host_key_pinner(scanner_executable=None, quiet=False):
+    if type(quiet) is not bool or (quiet and scanner_executable is None):
+        raise ValueError("Invalid GPU host-key scanner configuration")
+    if scanner_executable is None:
+        return pin_first_gpu_host_key
+    return partial(pin_first_gpu_host_key,
+                   scanner_executable=scanner_executable, quiet=quiet)
+
+
 def launch(ledger_path, attempt_id, project_id, directory, deadline_epoch, policy_path, *, popen=subprocess.Popen):
     """Launch the legacy ledger supervisor without changing its process contract."""
     directory = Path(directory).resolve()
@@ -62,12 +73,30 @@ def launch(ledger_path, attempt_id, project_id, directory, deadline_epoch, polic
 def launch_execution_store(state_config, attempt_id, project_id, directory, *,
                            gpu_ssh_key_file=None, gpu_known_hosts=None,
                            stop_on_controller_exit=False,
+                           gpu_host_key_tofu=False, reserve_cleanup_window=False,
+                           gpu_host_key_scan_executable=None,
+                           gpu_host_key_scan_quiet=False,
                            popen=subprocess.Popen):
     """Launch a store supervisor, optionally stopping when its stdin writer closes."""
     if (gpu_ssh_key_file is None) != (gpu_known_hosts is None):
         raise ValueError("GPU probe key and known-hosts paths must be supplied together")
     if type(stop_on_controller_exit) is not bool:
         raise TypeError("stop_on_controller_exit must be a bool")
+    if type(gpu_host_key_tofu) is not bool or (gpu_host_key_tofu and gpu_ssh_key_file is None):
+        raise ValueError("GPU host-key bootstrap requires GPU probe paths")
+    if type(reserve_cleanup_window) is not bool:
+        raise ValueError("Invalid cleanup window policy")
+    if type(gpu_host_key_scan_quiet) is not bool:
+        raise ValueError("Invalid GPU host-key scanner quiet option")
+    if gpu_host_key_scan_executable is None:
+        if gpu_host_key_scan_quiet:
+            raise ValueError("Quiet GPU host-key scan requires an explicit scanner")
+    else:
+        scanner = Path(gpu_host_key_scan_executable)
+        if (not gpu_host_key_tofu or gpu_ssh_key_file is None or
+                not scanner.is_absolute() or scanner.is_symlink() or
+                not scanner.is_file() or scanner.resolve(strict=True) != scanner.absolute()):
+            raise ValueError("Invalid explicit GPU host-key scanner")
     if not isinstance(state_config, StateStoreConfig):
         raise TypeError("state_config must be a StateStoreConfig")
     path = state_config.database_path(project_id)
@@ -101,6 +130,15 @@ def launch_execution_store(state_config, attempt_id, project_id, directory, *,
                           "--gpu-known-hosts", os.path.abspath(os.fspath(gpu_known_hosts))])
     if stop_on_controller_exit:
         arguments.append("--stop-on-controller-exit")
+    if gpu_host_key_tofu:
+        arguments.append("--gpu-host-key-tofu")
+    if gpu_host_key_scan_executable is not None:
+        arguments.extend(["--gpu-host-key-scan-executable",
+                          os.path.abspath(os.fspath(gpu_host_key_scan_executable))])
+        if gpu_host_key_scan_quiet:
+            arguments.append("--gpu-host-key-scan-quiet")
+    if reserve_cleanup_window:
+        arguments.append("--reserve-cleanup-window")
     return _launch(_bootstrap_argv(
         arguments, policy.provider_factory_module_roots), directory, popen=popen,
         stop_on_controller_exit=stop_on_controller_exit)
@@ -135,14 +173,25 @@ def main():
     parser.add_argument("--gpu-ssh-key-file")
     parser.add_argument("--gpu-known-hosts")
     parser.add_argument("--stop-on-controller-exit", action="store_true")
+    parser.add_argument("--gpu-host-key-tofu", action="store_true")
+    parser.add_argument("--gpu-host-key-scan-executable")
+    parser.add_argument("--gpu-host-key-scan-quiet", action="store_true")
+    parser.add_argument("--reserve-cleanup-window", action="store_true")
     args = parser.parse_args()
     if (args.gpu_ssh_key_file is None) != (args.gpu_known_hosts is None):
         parser.error("GPU probe requires both --gpu-ssh-key-file and --gpu-known-hosts")
+    if args.gpu_host_key_tofu and args.gpu_ssh_key_file is None:
+        parser.error("GPU host-key bootstrap requires GPU probe paths")
+    if args.gpu_host_key_scan_executable is None and args.gpu_host_key_scan_quiet:
+        parser.error("Quiet GPU host-key scan requires an explicit scanner")
     if (args.ledger is None) == (args.store_root is None):
         parser.error("select exactly one of --ledger or --store-root")
+    work_deadline_epoch = None
     if args.ledger is not None:
         if args.stop_on_controller_exit:
             parser.error("controller pipe supervision requires --store-root")
+        if args.reserve_cleanup_window:
+            parser.error("Reserved cleanup window requires --store-root mode")
         if args.gpu_ssh_key_file is not None:
             parser.error("GPU probe credentials are only valid in --store-root mode")
         if args.policy is None or args.controller_host is not None:
@@ -166,6 +215,10 @@ def main():
         store.project_policy_for_attempt(args.attempt)
         profile, _region = store.selected_resource_for_attempt(args.attempt)
         attempt = store.get_attempt(args.attempt)
+        if args.reserve_cleanup_window:
+            work_deadline_epoch = min(
+                attempt["deadline_epoch"],
+                attempt["created_epoch"] + store.attempt_runtime_seconds(args.attempt))
         if attempt["deadline_epoch"] != args.deadline:
             raise ValueError("Supervisor deadline does not match stored attempt")
         if args.gpu_ssh_key_file is not None and profile.kind is not ResourceKind.GPU:
@@ -179,6 +232,9 @@ def main():
             client, store, args.attempt, args.project,
             gpu_ssh_key_file=args.gpu_ssh_key_file,
             gpu_known_hosts=args.gpu_known_hosts,
+            gpu_host_key_tofu=args.gpu_host_key_tofu,
+            gpu_host_key_pinner=_gpu_host_key_pinner(
+                args.gpu_host_key_scan_executable, args.gpu_host_key_scan_quiet),
             supervisor_directory=args.directory)
     if current_boot_identity() is None:
         raise RuntimeError("host_boot_identity_unavailable")
@@ -206,11 +262,13 @@ def main():
                 pipe = os.fdopen(os.dup(sys.stdin.fileno()), "rb", buffering=0)
                 try:
                     run_supervisor(monitor, args.directory, args.deadline,
-                                   controller_exited=_watch_controller_pipe(pipe))
+                                   controller_exited=_watch_controller_pipe(pipe),
+                                   work_deadline_epoch=work_deadline_epoch)
                 finally:
                     pipe.close()
             else:
-                run_supervisor(monitor, args.directory, args.deadline)
+                run_supervisor(monitor, args.directory, args.deadline,
+                               work_deadline_epoch=work_deadline_epoch)
     finally:
         if os.name == "nt":
             ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)

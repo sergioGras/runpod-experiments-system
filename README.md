@@ -38,6 +38,15 @@ runtime through a bounded direct-SSH stdin channel
 and are excluded from command arguments and worker logs. This is synthetic-only
 engineering evidence, not a released or consumer-adopted capability.
 
+The source-corrected retry candidate adds an opt-in finite retry allowance for
+a terminal workload failure after a consumer records a corrected source. The
+store requires the same project/job/approval scope, a changed source digest,
+successful upload, a failed workload stage, successful cleanup and a bounded
+evidence digest. It does not decide whether a scientific result is acceptable;
+the consumer must check that before recording the retry proof. The default is
+zero, existing pre-create retry controls remain separate, and the feature is
+not part of the released package. See the [candidate record](docs/source-corrected-retry-20261209.md).
+
 Detailed design and development documents:
 
 - [Consumer interface](docs/consumer-interface.md)
@@ -58,6 +67,45 @@ These documents define the target design. Current package capabilities are descr
 * The caller remains responsible for owner approval, provider reconciliation, cleanup and data disclosure. A library function or an allocated wallet balance does not by itself authorize a particular experiment.
 
 ## Current foundation
+
+The store-backed serial GPU path supports opt-in first-use SSH host-key
+pinning via `AttemptWorkload.gpu_host_key_tofu`. After the guarded create
+binds the exact Pod, the separate supervisor verifies its static profile,
+region, rate and direct SSH route. It scans the endpoint's Ed25519 host key
+without sending credentials, binds the digest to the attempt, and runs its
+fixed GPU query with strict host-key checking. The workload and transfer
+gates still require verified GPU evidence. Existing callers can supply a
+pre-pinned key in the default mode. First-use pinning depends on the
+provider-reported endpoint and does not verify the first key out of band.
+The supervisor keeps the last sanitized startup phase and diagnostic code in
+its exact-attempt state through an overall attestation deadline and a same-boot
+supervisor restart. This distinguishes provider endpoint discovery, first-use
+host-key scanning, the strict SSH GPU probe, and GPU evidence validation. The
+scanner's own timeout leaves one second for it to exit before the hard local
+deadline when the remaining budget permits. It
+never stores raw SSH output or key material as diagnostic text.
+The internal serial workload can bind an explicit absolute scanner executable
+to the detached supervisor and request OpenSSH quiet mode when a reviewed
+client emits banner comments. Quiet mode is opt-in. Cleanup restarts preserve the
+attempt's TOFU, scanner and cleanup-window options. The default PATH lookup and
+behavior are unchanged. Consumers must bind the selected executable's identity
+in their source/config plan; client selection does not authenticate the first
+observed host key.
+
+If the exact bound Pod is observed missing or terminated before GPU
+attestation, and no local stop request or prior attestation event exists, the
+supervisor records `gpu_pod_ended_before_attestation` as a transient read
+failure before confirming absence. The serial engine preserves that typed
+failure if the supervisor exits in the same interval. This makes provider-side
+early termination distinguishable from an unresolved create or a policy
+rejection; retry still requires the caller's exact cleanup, budget and retry
+checks.
+
+Callers can also set `AttemptWorkload.reserve_cleanup_window` to have the
+supervisor start cleanup when the recorded attempt runtime expires, even if a
+transfer or worker is still running. The cleanup path and full exposure
+reservation remain active. These are additive options. Partition is the
+first intended adopter; Hybrid and MIAP keep their existing settings and pins.
 
 `runpod_experiments.budget.BudgetLedger` persists a cap, idempotent charges and estimated attempt exposures in SQLite using integer microdollars. The create path reserves exposure before provisioning and retains it after an ambiguous response until charges are reconciled. Delayed or unknown costs beyond that estimate must also be accounted for. This is accounting, not a provider billing limit.
 
@@ -139,6 +187,14 @@ each child attempt is reserved; a child retry callback must reserve under that
 same parent scope. The engine does not claim that one Pod provides isolation
 between logical worker roles, and this API is not yet stable or deployed by
 Partition.
+
+`RetryPolicy.max_attempts` remains the limit on provider create claims. A plan may
+also declare a small, finite `max_precreate_retries` allowance and exact sanitized
+error codes. The store admits an extra reservation ordinal only when the previous
+attempt is durably cancelled with no create claim, no Pod and no remaining cost
+hold, and its hash-chained `resource_mismatch` failure record matches the same
+approval and retry policy. Ambiguous creates and other failures do not qualify.
+Existing plans keep the default of zero extra reservations.
 
 Each `ExecutionPlan` contains only CPU profiles or only GPU profiles. Use a
 CPU-only plan when CPU satisfies the workload; use GPU profiles only for an

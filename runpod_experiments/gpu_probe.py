@@ -3,8 +3,11 @@ from __future__ import annotations
 
 from hashlib import sha256
 from pathlib import Path
+import os
 import shlex
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -15,6 +18,7 @@ from runpod_experiments.gpu_runtime import (
     parse_nvidia_smi,
 )
 from runpod_experiments.provider import SSHRouteEndpoint
+from runpod_experiments.ssh import ssh_public_key_fingerprint
 
 
 _MAX_KNOWN_HOSTS_BYTES = 1_048_576
@@ -22,6 +26,38 @@ _MAX_PRIVATE_KEY_BYTES = 1_048_576
 _MAX_SSH_OUTPUT_BYTES = 32_768
 _DRIVER_MARKER = b"__RPE_DRIVER_BEGIN__"
 _GPU_MARKER = b"__RPE_GPU_BEGIN__"
+GPU_HOST_KEY_DIAGNOSTIC_CODES = frozenset({
+    "gpu_host_key_not_ready", "gpu_host_key_scan_timeout",
+    "gpu_host_key_scan_nonzero_exit", "gpu_host_key_scan_failed",
+    "gpu_host_key_scan_invalid", "gpu_host_key_scanner_missing",
+    "gpu_host_key_policy_invalid", "gpu_host_key_changed",
+})
+GPU_ENDPOINT_DIAGNOSTIC_CODES = frozenset({
+    "direct_ssh_endpoint_unavailable", "direct_ssh_endpoint_invalid",
+    "attempt_pod_not_running", "attempt_pod_stopped", "attempt_ports_unverified",
+    "attempt_resource_shape_unverified", "attempt_pod_missing",
+})
+GPU_PROBE_DIAGNOSTIC_CODES = frozenset({
+    "gpu_probe_timeout", "gpu_probe_remote_failed", "gpu_probe_ssh_unavailable",
+    "gpu_probe_stdout_unavailable", "gpu_probe_reader_stalled",
+    "gpu_probe_output_exceeded", "gpu_probe_output_invalid",
+    "gpu_probe_known_hosts_invalid", "gpu_probe_known_hosts_changed",
+    "gpu_probe_known_hosts_unavailable", "gpu_probe_direct_route_required",
+    "gpu_probe_ssh_key_invalid",
+})
+GPU_EVIDENCE_DIAGNOSTIC_CODES = frozenset({
+    "gpu_count_mismatch", "gpu_vram_below_profile", "cuda_driver_below_profile",
+    "gpu_count_out_of_bounds", "probe_output_malformed", "probe_frame_malformed",
+    "probe_frame_empty", "driver_report_incomplete", "gpu_row_malformed",
+    "gpu_memory_malformed",
+})
+GPU_RUNTIME_DIAGNOSTIC_CODES = frozenset().union(
+    GPU_HOST_KEY_DIAGNOSTIC_CODES, GPU_ENDPOINT_DIAGNOSTIC_CODES,
+    GPU_PROBE_DIAGNOSTIC_CODES, GPU_EVIDENCE_DIAGNOSTIC_CODES)
+GPU_RUNTIME_DIAGNOSTIC_PHASES = frozenset({
+    "provider_endpoint", "host_key_scan", "strict_ssh_probe",
+    "host_key_verification", "gpu_evidence_validation",
+})
 
 
 class GPUProbeTransportError(RuntimeError):
@@ -149,6 +185,86 @@ def _frame_outputs(raw: bytes) -> tuple[bytes, bytes]:
     if not driver or not gpu_csv:
         raise GPURuntimeEvidenceError("probe_frame_empty")
     return gpu_csv + b"\n", driver + b"\n"
+
+
+def pin_first_gpu_host_key(endpoint: SSHRouteEndpoint, known_hosts: Path, *,
+                           timeout_seconds: int, runner=_run_bounded,
+                           scanner_executable: str | Path | None = None,
+                           quiet: bool = False) -> str:
+    """Scan only the already verified direct endpoint. Send no credentials or commands."""
+    if not isinstance(endpoint, SSHRouteEndpoint) or endpoint.route != "direct":
+        raise GPUProbeTransportError("gpu_host_key_policy_invalid")
+    if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 8:
+        raise ValueError("Host key scan timeout must be between 1 and 8 seconds")
+    if type(quiet) is not bool or (quiet and scanner_executable is None):
+        raise GPUProbeTransportError("gpu_host_key_policy_invalid")
+    target = Path(known_hosts)
+    if (target.is_symlink() or not target.is_file() or target.stat().st_size != 0
+            or target.resolve() != target.absolute()):
+        raise GPUProbeTransportError("gpu_host_key_policy_invalid")
+    if scanner_executable is None:
+        executable = shutil.which("ssh-keyscan")
+        if executable is None:
+            raise GPUProbeTransportError("gpu_host_key_scanner_missing")
+    else:
+        candidate = Path(scanner_executable)
+        try:
+            if (not candidate.is_absolute() or candidate.is_symlink() or
+                    not candidate.is_file() or
+                    candidate.resolve(strict=True) != candidate.absolute()):
+                raise ValueError
+        except (OSError, RuntimeError, ValueError):
+            raise GPUProbeTransportError("gpu_host_key_scanner_missing") from None
+        executable = str(candidate)
+    # Leave room for ssh-keyscan to report its own deadline and exit before
+    # the process watchdog kills it. OpenSSH's minimum -T is one second.
+    scanner_timeout = max(1, timeout_seconds - 1)
+    try:
+        argv = [executable]
+        if quiet:
+            argv.append("-q")
+        argv.extend(["-T", str(scanner_timeout), "-p", str(endpoint.port),
+                     "-t", "ed25519", endpoint.host])
+        output = runner(
+            argv,
+            timeout_seconds=timeout_seconds, max_output_bytes=4096)
+    except GPUProbeTransportError as exc:
+        if str(exc) == "gpu_probe_timeout":
+            raise GPUProbeTransportError("gpu_host_key_scan_timeout") from None
+        if str(exc) == "gpu_probe_remote_failed":
+            raise GPUProbeTransportError("gpu_host_key_scan_nonzero_exit") from None
+        raise GPUProbeTransportError("gpu_host_key_scan_failed") from None
+    expected_host = (endpoint.host if endpoint.port == 22
+                     else f"[{endpoint.host}]:{endpoint.port}")
+    try:
+        lines = set(output.decode("ascii").splitlines())
+        if not lines:
+            raise GPUProbeTransportError("gpu_host_key_not_ready")
+        if len(lines) != 1:
+            raise ValueError
+        host, algorithm, key = next(iter(lines)).split()
+        if host != expected_host or algorithm != "ssh-ed25519":
+            raise ValueError
+        ssh_public_key_fingerprint(f"{algorithm} {key}")
+        data = f"{host} {algorithm} {key}\n".encode("ascii")
+    except (AttributeError, UnicodeError, ValueError):
+        raise GPUProbeTransportError("gpu_host_key_scan_invalid") from None
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if target.is_symlink() or target.stat().st_size != 0:
+            raise GPUProbeTransportError("gpu_host_key_policy_invalid")
+        os.replace(temporary, target)
+    except OSError:
+        raise GPUProbeTransportError("gpu_host_key_policy_invalid") from None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return sha256_bytes(data)
 
 
 def probe_gpu_runtime(endpoint: SSHRouteEndpoint, key_file: str | Path,

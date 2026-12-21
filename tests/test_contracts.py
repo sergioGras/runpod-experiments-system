@@ -233,6 +233,36 @@ class ExecutionContractTests(unittest.TestCase):
             RetryPolicy(3, 900, (FailureCategory.AMBIGUOUS_OPERATION,))
         with self.assertRaises(ContractError):
             RetryPolicy(3, 900, (FailureCategory.TRANSIENT_READ,), 1000, 100)
+        bounded = RetryPolicy(
+            3, 900, (FailureCategory.TRANSIENT_READ,),
+            max_precreate_retries=1,
+            precreate_retryable_error_codes=("selected_region_not_available",))
+        plan = execution_plan(retry=bounded)
+        validate_attempt(plan, attempt(plan, attempt_number=4))
+        with self.assertRaises(ContractError):
+            validate_attempt(plan, attempt(plan, attempt_number=5))
+        source_corrected = RetryPolicy(
+            3, 900, (FailureCategory.TRANSIENT_READ,),
+            max_source_corrected_retries=1)
+        source_corrected_plan = execution_plan(retry=source_corrected)
+        validate_attempt(source_corrected_plan,
+                         attempt(source_corrected_plan, attempt_number=4))
+        with self.assertRaises(ContractError):
+            validate_attempt(source_corrected_plan,
+                             attempt(source_corrected_plan, attempt_number=5))
+        with self.assertRaises(ContractError):
+            RetryPolicy(3, 900, (FailureCategory.TRANSIENT_READ,),
+                        max_precreate_retries=True,
+                        precreate_retryable_error_codes=("selected_region_not_available",))
+        with self.assertRaises(ContractError):
+            RetryPolicy(3, 900, (FailureCategory.TRANSIENT_READ,),
+                        max_source_corrected_retries=True)
+        with self.assertRaises(ContractError):
+            RetryPolicy(3, 900, (FailureCategory.TRANSIENT_READ,),
+                        max_source_corrected_retries=4)
+        with self.assertRaises(ContractError):
+            RetryPolicy(3, 900, (FailureCategory.TRANSIENT_READ,),
+                        max_precreate_retries=1)
 
     def test_attempt_plan_binds_request_quote_policy_source_and_package(self):
         item = attempt()

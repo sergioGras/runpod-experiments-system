@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import subprocess
 import time
 from typing import Callable, Mapping
@@ -60,8 +61,27 @@ class AttemptWorkload:
     setup_arguments: tuple[str, ...] = ()
     setup_timeout_seconds: int = 900
     secret_environment_names: tuple[str, ...] = ()
+    gpu_host_key_tofu: bool = False
+    gpu_host_key_scan_executable: Path | None = None
+    gpu_host_key_scan_quiet: bool = False
+    reserve_cleanup_window: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.gpu_host_key_tofu) is not bool:
+            raise ValueError("gpu_host_key_tofu must be a boolean")
+        if type(self.gpu_host_key_scan_quiet) is not bool:
+            raise ValueError("gpu_host_key_scan_quiet must be a boolean")
+        if self.gpu_host_key_scan_executable is not None:
+            if not self.gpu_host_key_tofu:
+                raise ValueError("custom GPU host-key scanner requires TOFU")
+            scanner = Path(self.gpu_host_key_scan_executable)
+            if not scanner.is_absolute():
+                raise ValueError("GPU host-key scanner path must be absolute")
+            object.__setattr__(self, "gpu_host_key_scan_executable", scanner)
+        elif self.gpu_host_key_scan_quiet:
+            raise ValueError("quiet GPU host-key scanning requires an explicit scanner")
+        if type(self.reserve_cleanup_window) is not bool:
+            raise ValueError("reserve_cleanup_window must be a boolean")
         for field in ("source_root", "key_file", "known_hosts", "artifact_directory"):
             value = getattr(self, field)
             if not isinstance(value, (str, Path)):
@@ -310,24 +330,31 @@ class SerialExecutionEngine:
                                  "secret_environment_unavailable") from None
 
     @staticmethod
-    def _read_state(path: Path, *, sleep=time.sleep) -> dict:
-        # A detached supervisor atomically replaces this file while the engine
-        # polls it. Windows antivirus/indexing and filesystem filters can
-        # briefly deny a read or expose a replace boundary. Retry that narrow
-        # observation window; a persistent failure still fails closed, and
-        # identity/freshness checks remain the caller's responsibility.
-        delays = (0.025, 0.050, 0.100)
+    def _read_state(path: Path, *, sleep=None) -> dict:
+        # Atomic publication can briefly expose an incomplete read on Windows.
+        # Retry a bounded observation window while rejecting unsafe paths and
+        # oversized data immediately. Identity and freshness are checked separately.
+        sleeper = time.sleep if sleep is None else sleep
+        delays = (0.025, 0.050)
         for attempt in range(len(delays) + 1):
             try:
-                if path.is_symlink() or not path.is_file() or path.stat().st_size > 65_536:
-                    raise ValueError
-                state = strict_json_loads(path.read_bytes())
-            except (OSError, ValueError):
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_size > 65_536:
+                    raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
+                                         "supervisor_state_malformed")
+                raw = path.read_bytes()
+                if len(raw) > 65_536:
+                    raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
+                                         "supervisor_state_malformed")
+                state = strict_json_loads(raw)
+            except (OSError, ValueError) as error:
                 if attempt < len(delays):
-                    sleep(delays[attempt])
+                    sleeper(delays[attempt])
                     continue
+                code = ("supervisor_state_unavailable" if isinstance(error, OSError)
+                        else "supervisor_state_malformed")
                 raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
-                                     "supervisor_state_unavailable") from None
+                                     code) from None
             if not isinstance(state, dict):
                 raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
                                      "supervisor_state_malformed")
@@ -377,7 +404,6 @@ class SerialExecutionEngine:
         """Wait for supervisor evidence, bounded by the immutable attempt deadline."""
         end = self.monotonic() + max(0, attempt["deadline_epoch"] - self.clock())
         while self.monotonic() < end and self.clock() < attempt["deadline_epoch"]:
-            self._check_supervisor(process, directory, attempt, policy_sha256)
             try:
                 events = self.store.get_stage_events(attempt["attempt_id"])
             except ExecutionError:
@@ -387,8 +413,25 @@ class SerialExecutionEngine:
             if attestation_events:
                 latest = attestation_events[-1]
                 if latest.status is StageStatus.FAILED:
-                    raise ExecutionError(FailureCategory.RESOURCE_MISMATCH,
-                                         "gpu_runtime_attestation_rejected")
+                    raise ExecutionError(
+                        latest.failure_category or FailureCategory.RESOURCE_MISMATCH,
+                        latest.error_code or "gpu_runtime_attestation_rejected")
+            try:
+                self._check_supervisor(process, directory, attempt, policy_sha256)
+            except ExecutionError:
+                # Preserve a typed provider failure recorded just before the
+                # independent supervisor stopped updating its heartbeat.
+                events = self.store.get_stage_events(attempt["attempt_id"])
+                attestation_events = [event for event in events
+                                      if event.stage == "gpu_runtime_attestation"]
+                if attestation_events and attestation_events[-1].status is StageStatus.FAILED:
+                    latest = attestation_events[-1]
+                    raise ExecutionError(
+                        latest.failure_category or FailureCategory.RESOURCE_MISMATCH,
+                        latest.error_code or "gpu_runtime_attestation_rejected")
+                raise
+            if attestation_events:
+                latest = attestation_events[-1]
                 if latest.status is StageStatus.SUCCEEDED:
                     load_verified_gpu_attestation(
                         self.store, attempt["attempt_id"], known_hosts,
@@ -434,7 +477,10 @@ class SerialExecutionEngine:
     def _cleanup(self, attempt: dict, supervisor_directory: Path,
                  supervisor_process, collector_process, workload_process,
                  cleanup_timeout_seconds: int, *, gpu_ssh_key_file=None,
-                 gpu_known_hosts=None) -> CleanupStatus:
+                 gpu_known_hosts=None, gpu_host_key_tofu=False,
+                 gpu_host_key_scan_executable=None,
+                 gpu_host_key_scan_quiet=False,
+                 reserve_cleanup_window=False) -> CleanupStatus:
         attempt_id = attempt["attempt_id"]
 
         def close_control_pipe(process):
@@ -520,11 +566,21 @@ class SerialExecutionEngine:
                     supervisor_options = (
                         {"stop_on_controller_exit": True}
                         if self.stop_supervisor_on_controller_exit else {})
+                    if reserve_cleanup_window:
+                        supervisor_options["reserve_cleanup_window"] = True
                     if gpu_ssh_key_file is not None:
+                        options = {
+                            "gpu_ssh_key_file": gpu_ssh_key_file,
+                            "gpu_known_hosts": gpu_known_hosts,
+                            "gpu_host_key_tofu": gpu_host_key_tofu,
+                        }
+                        if gpu_host_key_scan_executable is not None:
+                            options["gpu_host_key_scan_executable"] = (
+                                gpu_host_key_scan_executable)
+                            options["gpu_host_key_scan_quiet"] = gpu_host_key_scan_quiet
                         supervisor_process = self.supervisor_launcher(
                             self.state_config, attempt_id, self.store.project_id,
-                            supervisor_directory, gpu_ssh_key_file=gpu_ssh_key_file,
-                            **supervisor_options, gpu_known_hosts=gpu_known_hosts)
+                            supervisor_directory, **supervisor_options, **options)
                     else:
                         supervisor_process = self.supervisor_launcher(
                             self.state_config, attempt_id, self.store.project_id,
@@ -573,6 +629,9 @@ class SerialExecutionEngine:
         project = self.store.project_id
         resource_profile, _ = self.store.selected_resource_for_attempt(attempt_id)
         gpu_attempt = resource_profile.kind is ResourceKind.GPU
+        if workload.gpu_host_key_tofu and (not gpu_attempt or workload.ssh_route != "direct"):
+            self._cancel_uncreated(attempt_id)
+            raise ExecutionError(FailureCategory.CONFIGURATION, "gpu_host_key_policy_invalid")
         supervisor_process = None
         collector_process = None
         setup_process = None
@@ -607,18 +666,20 @@ class SerialExecutionEngine:
 
         try:
             start("supervisor")
-            supervisor_options = (
-                {"stop_on_controller_exit": True}
-                if self.stop_supervisor_on_controller_exit else {})
+            options = ({"stop_on_controller_exit": True}
+                       if self.stop_supervisor_on_controller_exit else {})
             if gpu_attempt:
-                supervisor_process = self.supervisor_launcher(
-                    self.state_config, attempt_id, project, supervisor_directory,
-                    gpu_ssh_key_file=workload.key_file,
-                    **supervisor_options, gpu_known_hosts=workload.known_hosts)
-            else:
-                supervisor_process = self.supervisor_launcher(
-                    self.state_config, attempt_id, project, supervisor_directory,
-                    **supervisor_options)
+                options.update(gpu_ssh_key_file=workload.key_file,
+                               gpu_known_hosts=workload.known_hosts)
+            if workload.gpu_host_key_tofu:
+                options["gpu_host_key_tofu"] = True
+            if workload.gpu_host_key_scan_executable is not None:
+                options["gpu_host_key_scan_executable"] = workload.gpu_host_key_scan_executable
+                options["gpu_host_key_scan_quiet"] = workload.gpu_host_key_scan_quiet
+            if workload.reserve_cleanup_window:
+                options["reserve_cleanup_window"] = True
+            supervisor_process = self.supervisor_launcher(
+                self.state_config, attempt_id, project, supervisor_directory, **options)
             if (not callable(getattr(supervisor_process, "poll", None)) or
                     type(getattr(supervisor_process, "pid", None)) is not int or
                     supervisor_process.pid <= 0):
@@ -858,7 +919,13 @@ class SerialExecutionEngine:
                         attempt, supervisor_directory, supervisor_process,
                         collector_process, workload_process, cleanup_timeout_seconds,
                         gpu_ssh_key_file=workload.key_file if gpu_attempt else None,
-                        gpu_known_hosts=workload.known_hosts if gpu_attempt else None)
+                        gpu_known_hosts=workload.known_hosts if gpu_attempt else None,
+                        gpu_host_key_tofu=(workload.gpu_host_key_tofu if gpu_attempt else False),
+                        gpu_host_key_scan_executable=(
+                            workload.gpu_host_key_scan_executable if gpu_attempt else None),
+                        gpu_host_key_scan_quiet=(
+                            workload.gpu_host_key_scan_quiet if gpu_attempt else False),
+                        reserve_cleanup_window=workload.reserve_cleanup_window)
                 except Exception:
                     cleanup_status = CleanupStatus.FAILED
                 try:

@@ -28,6 +28,8 @@ from runpod_experiments.errors import ExecutionError
 from runpod_experiments.execution_store import (
     ExecutionStore, SERIAL_STORE_SCHEMA_VERSION, STORE_SCHEMA_VERSION,
     _execution_plan_matches_document, _project_policy_digest,
+    _source_corrected_retry_policy_compatible,
+    _source_corrected_transfer_compatible,
     _project_policy_from_payload,
 )
 from runpod_experiments.parallel_engine import (
@@ -60,7 +62,10 @@ COMMIT = "d" * 40
 def plan_for(now: int, *, max_total: int = 1_000_000, max_slots: int = 1,
              approval_slots: int | None = None, max_hourly: int = 700_000,
              hourly_rate: int = 300_000, approval_id: str = "approval-one",
-             job_id: str = "research-job", gpu: bool = False) -> ExecutionPlan:
+             job_id: str = "research-job", gpu: bool = False,
+             max_precreate_retries: int = 0,
+             precreate_retryable_error_codes: tuple[str, ...] = (),
+             max_source_corrected_retries: int = 0) -> ExecutionPlan:
     project = ProjectPolicy("synthetic-nebula", ("nebula-",), ZERO,
                             ("TEST-HOST",), max_active_resources=max_slots)
     approval = ApprovalScope(
@@ -78,7 +83,10 @@ def plan_for(now: int, *, max_total: int = 1_000_000, max_slots: int = 1,
         job_id, project, approval, COMMIT, SOURCE, CONFIG, PACKAGE,
         (resource,), provisioning, TransferManifest((), 1024, 4096),
         RetryPolicy(3, 3600, (FailureCategory.TRANSIENT_READ,
-                               FailureCategory.VERIFIED_CAPACITY_REJECTION)))
+                               FailureCategory.VERIFIED_CAPACITY_REJECTION),
+                    max_precreate_retries=max_precreate_retries,
+                    precreate_retryable_error_codes=precreate_retryable_error_codes,
+                    max_source_corrected_retries=max_source_corrected_retries))
 
 
 def attempt_for(plan: ExecutionPlan, attempt_id: str, number: int, now: int) -> AttemptPlan:
@@ -131,6 +139,227 @@ class ExecutionStoreTests(unittest.TestCase):
     def claim_after_preflight(self, attempt_id):
         prepare_test_preflight(self.store, attempt_id)
         self.store.claim_create(attempt_id)
+
+    def test_only_typed_cancelled_no_create_failure_allows_one_extra_reservation(self):
+        code = "selected_region_not_available"
+        plan = plan_for(
+            self.now, max_precreate_retries=1,
+            precreate_retryable_error_codes=(code,))
+        for number in (1, 2, 3):
+            attempt, _ = self.reserve(number, plan=plan)
+            self.store.cancel_uncreated(attempt.attempt_id)
+        prior = self.store.get_attempt("attempt-3")
+        self.store.record_precreate_failure(
+            "attempt-3", code, failure_category=FailureCategory.RESOURCE_MISMATCH,
+            evidence_sha256=ONE, plan=plan)
+
+        extra, _ = self.reserve(4, plan=plan)
+        self.assertEqual(extra.attempt_number, 4)
+        self.assertTrue(self.store.verify_event_chain())
+        self.assertEqual(self.store.get_attempt("attempt-3"), prior)
+        with self.assertRaises(ContractError):
+            self.reserve(5, plan=plan)
+
+    def test_extra_reservation_rejects_missing_or_mismatched_precreate_proof(self):
+        code = "selected_region_not_available"
+        plan = plan_for(
+            self.now, max_precreate_retries=1,
+            precreate_retryable_error_codes=(code,))
+        for number in (1, 2, 3):
+            attempt, _ = self.reserve(number, plan=plan)
+            self.store.cancel_uncreated(attempt.attempt_id)
+        with self.assertRaises(ExecutionError) as missing:
+            self.reserve(4, plan=plan)
+        self.assertEqual(missing.exception.code, "precreate_retry_evidence_missing")
+        with self.assertRaises(ExecutionError) as wrong:
+            self.store.record_precreate_failure(
+                "attempt-3", "different_failure",
+                failure_category=FailureCategory.RESOURCE_MISMATCH,
+                evidence_sha256=ONE, plan=plan)
+        self.assertEqual(wrong.exception.code, "precreate_retry_not_approved_by_plan")
+
+    def test_source_corrected_retry_requires_failed_cleaned_attempt_and_new_source(self):
+        plan = replace(
+            plan_for(self.now, max_source_corrected_retries=1),
+            transfers=TransferManifest((
+                ManifestFile("bootstrap.py", "1" * 64, 12, TransferDirection.UPLOAD),
+                ManifestFile("result.json", "2" * 64, 0, TransferDirection.DOWNLOAD),
+            ), 1024, 4096))
+        for number in (1, 2):
+            attempt, _ = self.reserve(number, plan=plan)
+            self.store.cancel_uncreated(attempt.attempt_id)
+        attempt, _ = self.reserve(3, plan=plan)
+        self.claim_after_preflight(attempt.attempt_id)
+        self.store.bind_pod(attempt.attempt_id, "pod-3", pod_name(3))
+        self.store.append_stage_event(attempt.attempt_id, "upload", StageStatus.STARTED)
+        self.store.append_stage_event(attempt.attempt_id, "upload", StageStatus.SUCCEEDED)
+        self.store.append_stage_event(attempt.attempt_id, "workload", StageStatus.STARTED)
+        self.store.append_stage_event(
+            attempt.attempt_id, "workload", StageStatus.FAILED,
+            failure_category=FailureCategory.WORKLOAD_FAILURE,
+            error_code="workload_exit_nonzero")
+        self.store.append_stage_event(attempt.attempt_id, "cleanup", StageStatus.STARTED)
+        self.store.request_stop(attempt.attempt_id)
+        self.store.confirm_termination(attempt.attempt_id, "pod-3", ONE)
+        self.store.append_stage_event(attempt.attempt_id, "cleanup", StageStatus.SUCCEEDED)
+
+        corrected = replace(
+            plan, source_commit="e" * 40, source_sha256="f" * 64,
+            transfers=TransferManifest((
+                ManifestFile("bootstrap.py", "3" * 64, 18, TransferDirection.UPLOAD),
+                ManifestFile("result.json", "4" * 64, 0, TransferDirection.DOWNLOAD),
+            ), 1024, 4096))
+        prior_payload = json.loads(encode_document("execution_plan", plan))["payload"]
+        self.assertTrue(_source_corrected_transfer_compatible(prior_payload, corrected))
+        with self.assertRaises(ExecutionError) as unchanged:
+            self.store.record_source_corrected_failure(attempt.attempt_id, plan, "9" * 64)
+        self.assertEqual(unchanged.exception.code, "source_corrected_retry_scope_mismatch")
+        altered_retry = replace(
+            corrected, retry=replace(corrected.retry, initial_backoff_ms=500))
+        with self.assertRaises(ExecutionError) as changed_policy:
+            self.store.record_source_corrected_failure(
+                attempt.attempt_id, altered_retry, "9" * 64)
+        self.assertEqual(changed_policy.exception.code, "source_corrected_retry_scope_mismatch")
+        expanded_manifest = replace(
+            corrected, transfers=TransferManifest((
+                ManifestFile("bootstrap.py", "3" * 64, 18, TransferDirection.UPLOAD),
+                ManifestFile("private.bin", "5" * 64, 8, TransferDirection.UPLOAD),
+                ManifestFile("result.json", "4" * 64, 0, TransferDirection.DOWNLOAD),
+            ), 1024, 4096))
+        self.assertFalse(_source_corrected_transfer_compatible(
+            prior_payload, expanded_manifest))
+        with self.assertRaises(ExecutionError) as widened_manifest:
+            self.store.record_source_corrected_failure(
+                attempt.attempt_id, expanded_manifest, "9" * 64)
+        self.assertEqual(widened_manifest.exception.code, "source_corrected_retry_scope_mismatch")
+        self.store.record_source_corrected_failure(attempt.attempt_id, corrected, "9" * 64)
+        retry = attempt_for(corrected, "attempt-4", 4, self.now)
+        self.store.reserve_attempt(corrected, retry, pod_name(4))
+        self.assertEqual(self.store.get_attempt("attempt-4")["state"], "reserved")
+        self.assertTrue(self.store.verify_event_chain())
+        with self.assertRaises(ExecutionError) as ineligible:
+            self.store.record_source_corrected_failure("attempt-4", corrected, "8" * 64)
+        self.assertEqual(ineligible.exception.code,
+                         "source_corrected_retry_workload_not_eligible")
+
+    def test_source_corrected_retry_accepts_only_the_additive_legacy_policy_field(self):
+        prior = plan_for(self.now)
+        prior_payload = json.loads(encode_document("execution_plan", prior))["payload"]
+        prior_payload["retry"].pop("max_source_corrected_retries")
+        corrected = replace(
+            prior, retry=replace(prior.retry, max_source_corrected_retries=1))
+        self.assertTrue(_source_corrected_retry_policy_compatible(prior_payload, corrected))
+        changed_backoff = replace(
+            corrected, retry=replace(corrected.retry, initial_backoff_ms=500))
+        self.assertFalse(_source_corrected_retry_policy_compatible(
+            prior_payload, changed_backoff))
+
+    def test_source_corrected_retry_accepts_confirmed_supervisor_state_unavailable(self):
+        plan = replace(
+            plan_for(self.now, max_source_corrected_retries=1),
+            transfers=TransferManifest((
+                ManifestFile("bootstrap.py", "1" * 64, 12, TransferDirection.UPLOAD),
+                ManifestFile("result.json", "2" * 64, 0, TransferDirection.DOWNLOAD),
+            ), 1024, 4096))
+        for number in (1, 2):
+            attempt, _ = self.reserve(number, plan=plan)
+            self.store.cancel_uncreated(attempt.attempt_id)
+        attempt, _ = self.reserve(3, plan=plan)
+        self.claim_after_preflight(attempt.attempt_id)
+        self.store.bind_pod(attempt.attempt_id, "pod-3", pod_name(3))
+        self.store.append_stage_event(attempt.attempt_id, "upload", StageStatus.STARTED)
+        self.store.append_stage_event(attempt.attempt_id, "upload", StageStatus.SUCCEEDED)
+        self.store.append_stage_event(attempt.attempt_id, "workload", StageStatus.STARTED)
+        self.store.append_stage_event(
+            attempt.attempt_id, "workload", StageStatus.FAILED,
+            failure_category=FailureCategory.RECONCILIATION_REQUIRED,
+            error_code="supervisor_state_unavailable")
+        self.store.append_stage_event(attempt.attempt_id, "cleanup", StageStatus.STARTED)
+        self.store.request_stop(attempt.attempt_id)
+        self.store.confirm_termination(attempt.attempt_id, "pod-3", ONE)
+        self.store.append_stage_event(attempt.attempt_id, "cleanup", StageStatus.SUCCEEDED)
+
+        corrected = replace(
+            plan, source_commit="e" * 40, source_sha256="f" * 64,
+            transfers=TransferManifest((
+                ManifestFile("bootstrap.py", "3" * 64, 18, TransferDirection.UPLOAD),
+                ManifestFile("result.json", "4" * 64, 0, TransferDirection.DOWNLOAD),
+            ), 1024, 4096))
+        self.store.record_source_corrected_failure(attempt.attempt_id, corrected, "9" * 64)
+        retry = attempt_for(corrected, "attempt-4", 4, self.now)
+        self.store.reserve_attempt(corrected, retry, pod_name(4))
+        self.assertEqual(self.store.get_attempt("attempt-4")["state"], "reserved")
+        self.assertTrue(self.store.verify_event_chain())
+
+    def test_source_corrected_retry_rejects_other_supervisor_state_errors(self):
+        plan = replace(
+            plan_for(self.now, max_source_corrected_retries=1),
+            transfers=TransferManifest((
+                ManifestFile("bootstrap.py", "1" * 64, 12, TransferDirection.UPLOAD),
+                ManifestFile("result.json", "2" * 64, 0, TransferDirection.DOWNLOAD),
+            ), 1024, 4096))
+        for number in (1, 2):
+            attempt, _ = self.reserve(number, plan=plan)
+            self.store.cancel_uncreated(attempt.attempt_id)
+        attempt, _ = self.reserve(3, plan=plan)
+        self.claim_after_preflight(attempt.attempt_id)
+        self.store.bind_pod(attempt.attempt_id, "pod-3", pod_name(3))
+        self.store.append_stage_event(attempt.attempt_id, "upload", StageStatus.STARTED)
+        self.store.append_stage_event(attempt.attempt_id, "upload", StageStatus.SUCCEEDED)
+        self.store.append_stage_event(attempt.attempt_id, "workload", StageStatus.STARTED)
+        self.store.append_stage_event(
+            attempt.attempt_id, "workload", StageStatus.FAILED,
+            failure_category=FailureCategory.RECONCILIATION_REQUIRED,
+            error_code="supervisor_state_malformed")
+        self.store.append_stage_event(attempt.attempt_id, "cleanup", StageStatus.STARTED)
+        self.store.request_stop(attempt.attempt_id)
+        self.store.confirm_termination(attempt.attempt_id, "pod-3", ONE)
+        self.store.append_stage_event(attempt.attempt_id, "cleanup", StageStatus.SUCCEEDED)
+
+        corrected = replace(
+            plan, source_commit="e" * 40, source_sha256="f" * 64,
+            transfers=TransferManifest((
+                ManifestFile("bootstrap.py", "3" * 64, 18, TransferDirection.UPLOAD),
+                ManifestFile("result.json", "4" * 64, 0, TransferDirection.DOWNLOAD),
+            ), 1024, 4096))
+        with self.assertRaises(ExecutionError) as ineligible:
+            self.store.record_source_corrected_failure(
+                attempt.attempt_id, corrected, "9" * 64)
+        self.assertEqual(ineligible.exception.code,
+                         "source_corrected_retry_workload_not_eligible")
+
+    def test_extra_reservations_enforce_precreate_and_source_retry_classes_separately(self):
+        code = "selected_region_not_available"
+        plan = plan_for(
+            self.now, max_precreate_retries=1,
+            precreate_retryable_error_codes=(code,),
+            max_source_corrected_retries=1)
+        for number in (1, 2):
+            attempt, _exposure = self.reserve(number, plan=plan)
+            self.store.cancel_uncreated(attempt.attempt_id)
+        attempt, _exposure = self.reserve(3, plan=plan)
+        self.store.append_stage_event(
+            attempt.attempt_id, "create", StageStatus.FAILED,
+            failure_category=FailureCategory.RESOURCE_MISMATCH, error_code=code)
+        self.store.record_precreate_failure(
+            attempt.attempt_id, code, failure_category=FailureCategory.RESOURCE_MISMATCH,
+            evidence_sha256="7" * 64, plan=plan)
+        self.store.cancel_uncreated(attempt.attempt_id)
+
+        fourth = attempt_for(plan, "attempt-4", 4, self.now)
+        self.store.reserve_attempt(plan, fourth, pod_name(4))
+        self.store.append_stage_event(
+            "attempt-4", "create", StageStatus.FAILED,
+            failure_category=FailureCategory.RESOURCE_MISMATCH, error_code=code)
+        self.store.record_precreate_failure(
+            "attempt-4", code, failure_category=FailureCategory.RESOURCE_MISMATCH,
+            evidence_sha256="8" * 64, plan=plan)
+        self.store.cancel_uncreated("attempt-4")
+
+        fifth = attempt_for(plan, "attempt-5", 5, self.now)
+        with self.assertRaises(ExecutionError) as exhausted:
+            self.store.reserve_attempt(plan, fifth, pod_name(5))
+        self.assertEqual(exhausted.exception.code, "precreate_retry_limit_exceeded")
 
     def activate_and_terminate(self, attempt, number=1):
         self.claim_after_preflight(attempt.attempt_id)

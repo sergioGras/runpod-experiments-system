@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import io
 from pathlib import Path
@@ -5,11 +6,13 @@ import shlex
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from runpod_experiments.gpu_probe import (
-    GPUProbeTransportError, _run_bounded, probe_gpu_runtime,
+    GPUProbeTransportError, _run_bounded, pin_first_gpu_host_key, probe_gpu_runtime,
 )
 from runpod_experiments.provider import SSHRouteEndpoint
+from runpod_experiments.supervisor_process import _gpu_host_key_pinner
 
 
 FRAME = (
@@ -30,6 +33,85 @@ class GPUProbeTests(unittest.TestCase):
         self.known_hosts = self.root / "known_hosts"
         self.known_hosts.write_bytes(b"[gpu.example]:22 ssh-ed25519 AAAA\n")
         self.endpoint = SSHRouteEndpoint("gpu.example", 22, "root", "direct")
+
+    def test_first_key_scan_checks_host_and_never_overwrites_a_pin(self):
+        self.known_hosts.write_bytes(b"")
+        kind = b"ssh-ed25519"
+        blob = len(kind).to_bytes(4, "big") + kind + (32).to_bytes(4, "big") + bytes(range(32))
+        line = b"gpu.example ssh-ed25519 " + base64.b64encode(blob) + b"\n"
+        with patch("runpod_experiments.gpu_probe.shutil.which", return_value="ssh-keyscan"):
+            with self.assertRaisesRegex(GPUProbeTransportError, "gpu_host_key_scan_invalid"):
+                pin_first_gpu_host_key(self.endpoint, self.known_hosts, timeout_seconds=2,
+                                       runner=lambda *_a, **_kw: line.replace(b"gpu", b"wrong"))
+            self.assertEqual(self.known_hosts.read_bytes(), b"")
+            digest = pin_first_gpu_host_key(self.endpoint, self.known_hosts, timeout_seconds=2,
+                                            runner=lambda *_a, **_kw: line)
+            self.assertEqual(digest, hashlib.sha256(line).hexdigest())
+            with self.assertRaisesRegex(GPUProbeTransportError, "gpu_host_key_policy_invalid"):
+                pin_first_gpu_host_key(self.endpoint, self.known_hosts, timeout_seconds=2,
+                                       runner=lambda *_a, **_kw: self.fail("must not scan again"))
+
+    def test_first_key_scan_keeps_timeout_nonzero_exit_and_empty_result_distinct(self):
+        self.known_hosts.write_bytes(b"")
+        with patch("runpod_experiments.gpu_probe.shutil.which", return_value="ssh-keyscan"):
+            for runner_error, expected in (
+                    ("gpu_probe_timeout", "gpu_host_key_scan_timeout"),
+                    ("gpu_probe_remote_failed", "gpu_host_key_scan_nonzero_exit")):
+                def failed_runner(*_args, _code=runner_error, **_kwargs):
+                    raise GPUProbeTransportError(_code)
+
+                with self.subTest(expected=expected):
+                    with self.assertRaisesRegex(GPUProbeTransportError, expected):
+                        pin_first_gpu_host_key(
+                            self.endpoint, self.known_hosts, timeout_seconds=2,
+                            runner=failed_runner)
+                    self.assertEqual(self.known_hosts.read_bytes(), b"")
+
+            with self.assertRaisesRegex(GPUProbeTransportError, "gpu_host_key_not_ready"):
+                pin_first_gpu_host_key(
+                    self.endpoint, self.known_hosts, timeout_seconds=2,
+                    runner=lambda *_a, **_kw: b"")
+            self.assertEqual(self.known_hosts.read_bytes(), b"")
+
+    def test_host_key_scan_leaves_time_for_the_scanner_to_report_failure(self):
+        self.known_hosts.write_bytes(b"")
+        for hard_limit, scanner_limit in ((8, 7), (4, 3), (1, 1)):
+            def unavailable(argv, *, timeout_seconds, max_output_bytes):
+                self.assertEqual(argv[1:3], ["-T", str(scanner_limit)])
+                self.assertEqual(timeout_seconds, hard_limit)
+                self.assertEqual(max_output_bytes, 4096)
+                raise GPUProbeTransportError("gpu_probe_remote_failed")
+
+            with self.subTest(hard_limit=hard_limit), patch(
+                    "runpod_experiments.gpu_probe.shutil.which", return_value="ssh-keyscan"):
+                with self.assertRaisesRegex(GPUProbeTransportError, "gpu_host_key_scan_nonzero_exit"):
+                    pin_first_gpu_host_key(self.endpoint, self.known_hosts,
+                                           timeout_seconds=hard_limit, runner=unavailable)
+                self.assertEqual(self.known_hosts.read_bytes(), b"")
+
+    def test_explicit_quiet_scanner_uses_the_bound_binary_without_path_lookup(self):
+        self.known_hosts.write_bytes(b"")
+        scanner = self.root / "ssh-keyscan.exe"
+        scanner.write_bytes(b"synthetic executable placeholder")
+        kind = b"ssh-ed25519"
+        blob = len(kind).to_bytes(4, "big") + kind + (32).to_bytes(4, "big") + bytes(range(32))
+        line = b"gpu.example ssh-ed25519 " + base64.b64encode(blob) + b"\n"
+        captured = {}
+
+        def runner(argv, **kwargs):
+            captured.update(argv=argv, kwargs=kwargs)
+            return line
+
+        pinner = _gpu_host_key_pinner(scanner, quiet=True)
+        with patch("runpod_experiments.gpu_probe.shutil.which",
+                   side_effect=AssertionError("explicit scanner must not use PATH")):
+            digest = pinner(self.endpoint, self.known_hosts,
+                            timeout_seconds=2, runner=runner)
+        self.assertEqual(digest, hashlib.sha256(line).hexdigest())
+        self.assertEqual(captured["argv"], [str(scanner), "-q", "-T", "1", "-p", "22",
+                                             "-t", "ed25519", "gpu.example"])
+        self.assertEqual(captured["kwargs"], {"timeout_seconds": 2, "max_output_bytes": 4096})
+        self.assertEqual(self.known_hosts.read_bytes(), line)
 
     def test_probe_uses_fixed_read_only_command_and_strict_direct_host_key(self):
         captured = {}
