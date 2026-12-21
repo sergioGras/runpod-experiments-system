@@ -1228,6 +1228,7 @@ def build(*, store, attempt_id, purpose):
         source = '''
 import os
 import sys
+import subprocess
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from runpod_experiments.state_config import StateStoreConfig

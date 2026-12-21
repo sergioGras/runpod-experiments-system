@@ -24,7 +24,7 @@ These statuses are separate; a test count alone does not establish coverage.
 | Provider boundary | `tests/test_provider.py`: synthetic inventory, quotes, billing and sanitized errors | Account responses, delayed billing finality and current API compatibility unqualified |
 | Store/admission | `tests/test_execution_store.py`: actual SQLite, independent-process serial/group cap races, crash rollback, holds, adjustments, immutable parent/child admission and explicit v4 migration; two-child fake-provider execution confirms independent watchdogs and exact cleanup | One configured host; private-store migration and cross-host coordination remain unverified |
 | Supervision | Store tests include a real detached child surviving launcher-parent exit; GPU supervision tests bind runtime evidence before SSH | Not a complete supported-host/interpreter/package qualification matrix |
-| Transfers | `tests/test_connections.py`, `tests/test_proxy_ssh.py`, `tests/test_store_create.py`: exact identity, direct/proxy framing, chunks, hashes and bounds | Shared transfers do not resume interrupted files; proxy is finite PTY commands, not binary interactive workload transport |
+| Transfers | `tests/test_connections.py`, `tests/test_proxy_ssh.py`, `tests/test_store_create.py`: exact identity, direct/proxy framing, chunks, hashes and bounds | Isolated candidate adds offline-verified resume for direct uploads; proxy resume and all live transport behavior remain unqualified |
 | Serial engine | `tests/test_store_create.py`, `tests/test_gpu_supervision.py`: complete fake CPU/GPU attempts, finite retries, deadline failures and restart cleanup | No integrated live qualification or consumer acceptance |
 | Setup | `tests/test_store_create.py`: invalid process handle, poll error, nonzero exit, timeout, supervisor loss, and terminate/kill failure all fail before collection/workload and still attempt provider cleanup | A local process stop that cannot be confirmed still requires reconciliation |
 | Interactive I/O | `tests/test_interactive_workload.py`, `tests/test_interactive_ssh.py`, `tests/test_binary_process.py`: bounded sessions and process I/O | No consumer protocol or scientific-equivalence proof |
@@ -493,3 +493,90 @@ and no active integration cutover is authorized by these tests. Proxy and
 interactive secret delivery remain unqualified. Contract v3 and store schema
 v5 do not have a general upgrade path; the explicit serial-store schema-v4
 migration remains available under its reconciliation preconditions.
+
+## Isolated direct-resume candidate — 2026-11-13
+
+Commit `6296795` on branch `codex/resumable-transfer`, based on shared design
+commit `32b1b90`, prototypes resumable direct SSH uploads. A per-file partial
+name is bound to the reviewed SHA-256. Each invocation probes the remote
+destination and prefix,
+compares the prefix hash with the local source, and resumes at the verified
+offset. A corrupt prefix resets; an oversized prefix is rejected. Publication
+uses a same-directory hard link for no-clobber atomicity, and a lost publication
+acknowledgement is reconciled by checking the exact destination size and hash.
+The behavior now applies to small and chunked files on the direct route. The
+proxy route is unchanged.
+
+Offline evidence: `tests/test_upload_resume.py` runs the actual receiver shell
+commands through Git Bash with local temporary files and no SSH/provider
+networking. Seven cases pass, including a real partial write, corrupt and
+oversized partials, mismatched destination protection, idempotent completed
+files, lost publish acknowledgement and transfer-guard stopping. Also passed
+`test_connections.py` (14 tests) and `test_store_create.py` (32 tests) on
+Python 3.12.10. These checks do not qualify SSH, RunPod's remote shell, transfer
+latency or billing.
+
+Before rebasing onto `32b1b90`, a broad run on base `508c181` reported 214 tests,
+one skipped, and one failed test with a cleanup error. The detached-supervisor
+test relied on a temporary `sitecustomize.py` loaded through `PYTHONPATH`; this
+workstation's embeddable Python `python312._pth` ignores that variable in child
+interpreters. The child therefore missed its fake provider opener and remained
+in stopping/unresolved state after provider-read errors. No provider create or
+model transfer was performed. The runtime configuration was restored.
+
+The test now injects the narrow fake provider module explicitly through the
+existing `popen` seam and checks that the generated supervisor bootstrap is the
+expected one. Production launch code is unchanged. The exact detached-process
+test passed, then the full unfiltered suite on the rebased candidate ran 223
+tests: 222 passed and one platform-capability test skipped, on Python 3.12.10.
+Because child tests also need the shared source path, it was temporarily added
+to the workstation's embeddable `python312._pth` for this run; its original bytes were
+restored afterward. The suite used local synthetic providers and no SSH or
+cloud resources. The earlier filtered run's 222/223 result is retained as
+historical evidence, not the latest status.
+
+The focused set also passed 78 tests: direct-resume receiver (7), connections
+(14), store-create (32), host identity (5), persisted attempts/deadlines (14)
+and launch (6). This closes source-suite coverage for this candidate. The local
+artifact build, installed full wheel suite, sdist installation and focused
+installed process tests are recorded below; live SSH/remote-shell behavior,
+proxy resume, provider compatibility, consumer acceptance and release review
+remain open.
+
+Consumer disposition: none adopts this branch. Hybrid retains its current
+resumable uploader and pinned shared revision; MIAP and Partition require their
+own direct-route conformance checks before any pin change. Same-Pod partials do
+not survive Pod replacement.
+
+## Local candidate artifact qualification — 2026-11-13
+
+Built the source at `8d2a554` with Python 3.12.10 on Windows AMD64 using
+`setuptools` 84.2.1 and `wheel` 0.48.0. The official PyPI wheels were SHA-256
+checked against their PyPI metadata; `pip` 26.3 installed the local candidate
+with network access disabled. The artifacts and a private local qualification
+manifest are outside Git under the workstation tooling directory and are not
+published or released.
+
+- Wheel `runpod_experiments_system-0.2.0.dev0-py3-none-any.whl`, SHA-256
+  `bc5e5489a852f1d393f14828fd80262164a2bca3a96c994a842a4cafd2144cf1`.
+- Sdist `runpod_experiments_system-0.2.0.dev0.tar.gz`, SHA-256
+  `4b31880773f2d7a888910645e73851ec79f50f6e058d05df41c6b9846dabbeba`.
+
+The wheel contains package modules and distribution metadata only. The sdist
+contains package source, build metadata, README and generic tests; no consumer
+records, credentials, weights, run data or scientific outputs were present.
+The wheel installed into an isolated target with module origins asserted below
+that target. Its installed full suite ran 223 tests: 222 passed and one Windows
+symlink-capability test skipped. The installed sdist was built and installed
+offline, then passed the seven direct-resume tests and real detached-supervisor
+parent-exit test. The installed `runpod-experiment-supervisor --help` entry
+point also exited successfully. The sdist-built wheel had SHA-256
+`fbbc3bbd4618b1b8b5b6d38d6220f02579865b95eb1abfbfff086f67a9d9c232`; its
+member names and payloads matched the primary wheel although archive hashes
+differed.
+
+This is local Windows/embedded-Python packaging and process evidence, not a
+release, consumer adoption, live SSH/remote-shell test, provider compatibility
+check, proxy-resume proof or billing qualification. Hybrid remains on its old
+pin. Release still needs license/source-ownership review and a reviewed durable
+artifact destination.
