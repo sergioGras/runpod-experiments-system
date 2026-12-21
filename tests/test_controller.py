@@ -40,7 +40,7 @@ class ControllerTests(unittest.TestCase):
                     request, Supervisor(), root, 1500, policy, quote_validator=lambda *_: None,
                     clock=lambda: next(ticks))
 
-    def test_accepts_supervisor_heartbeat_written_during_quote_check(self):
+    def test_accepts_supervisor_heartbeat_written_during_quote_check_with_small_future_skew(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             registry_path = root / "projects.json"
@@ -70,7 +70,7 @@ class ControllerTests(unittest.TestCase):
 
             ticks = iter((1000, 1002))
             def quote_validator(*_):
-                state["heartbeat_epoch"] = 1001
+                state["heartbeat_epoch"] = 1003
                 state_path.write_text(json.dumps(state))
 
             result = create_attempt(Provider(), ledger, registry, budget, "attempt-1", "project-one",

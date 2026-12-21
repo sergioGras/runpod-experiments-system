@@ -283,6 +283,15 @@ Do not mix the two ledgers for one attempt or run both controllers against the
 same job. Cut over only after restart, ambiguous-create reconciliation,
 exact-Pod deletion and confirmed-absence conformance tests pass.
 
+Heartbeat publication follow-up (2026-12-04): Windows atomic-replacement retries
+now cover up to 3.175 seconds for recognized sharing/access errors, still below
+the 60-second heartbeat freshness limit. Exhausted and non-retryable write errors
+continue to latch cleanup; a subsequent successful state write preserves only
+structured error type, OS codes, stage and retry count (no raw exception text).
+Synthetic coverage includes delayed recovery, retry exhaustion and immediate
+failure for an unclassified access error. Consumer adoption remains separate
+from this shared source change.
+
 ## M5 and M6: transport, workload execution and retries
 
 Promote bounded streaming upload and archive download into the common transfer

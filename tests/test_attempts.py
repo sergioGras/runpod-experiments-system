@@ -1,9 +1,12 @@
+import json
+import os
 import sqlite3
 import tempfile
 import threading
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 from runpod_experiments.attempts import AttemptError, AttemptLedger, reconcile_candidate
 from runpod_experiments.ownership import delete_attempt
@@ -132,6 +135,108 @@ class AttemptTests(unittest.TestCase):
             self.assertTrue(state["terminated"])
             self.assertTrue((Path(directory) / "stop.request").exists())
             self.assertTrue((Path(directory) / "supervisor.json").exists())
+
+    def test_supervisor_persists_stop_file_reason(self):
+        with tempfile.TemporaryDirectory() as directory:
+            class FakeClient:
+                def pods(self): return []
+            class FakeMonitor:
+                client = FakeClient()
+                attempt_id, project_id, policy, stopping = "a", "hybrid-inference", None, False
+                def observe(self, stop=False):
+                    return "terminated" if stop else "active"
+
+            (Path(directory) / "stop.request").touch()
+            state = run_supervisor(
+                FakeMonitor(), directory, 200, interval=1, clock=lambda: 100,
+                sleep=lambda _: None, max_polls=1)
+            self.assertTrue(state["stopping"])
+            self.assertEqual(state["stop_reason"], "stop_file_requested")
+
+    def test_supervisor_persists_error_limit_reason(self):
+        with tempfile.TemporaryDirectory() as directory:
+            class FakeClient:
+                def pods(self): raise RuntimeError("synthetic provider read failure")
+            class FakeMonitor:
+                client = FakeClient()
+                attempt_id, project_id, policy, stopping = "a", "hybrid-inference", None, False
+                def observe(self, stop=False): raise AssertionError("observe must not run")
+
+            state = run_supervisor(
+                FakeMonitor(), directory, 200, interval=1, error_limit=1,
+                clock=lambda: 100, sleep=lambda _: None, max_polls=1)
+            self.assertTrue(state["stopping"])
+            self.assertEqual(state["stop_reason"], "supervisor_error_limit")
+            self.assertEqual(state["last_error_type"], "RuntimeError")
+
+    def test_supervisor_recovers_from_a_transient_windows_heartbeat_replace_error(self):
+        self._check_supervisor_replace_errors(1, None)
+
+    def test_supervisor_recovers_from_a_delayed_windows_heartbeat_replace_error(self):
+        self._check_supervisor_replace_errors(4, None)
+
+    def test_supervisor_requests_cleanup_after_windows_replace_retries_exhaust(self):
+        self._check_supervisor_replace_errors(8, "supervisor_state_write_failed")
+
+    def test_supervisor_does_not_retry_unclassified_permission_errors(self):
+        self._check_supervisor_replace_errors(
+            1, "supervisor_state_write_failed", winerror=None)
+
+    def _check_supervisor_replace_errors(self, failures, expected_reason, *, winerror=5):
+        class FakeClient:
+            def pods(self): return []
+
+        class FakeMonitor:
+            client = FakeClient()
+            attempt_id, project_id, policy, stopping = "a", "synthetic", None, False
+
+            def __init__(self): self.calls = []
+
+            def observe(self, stop=False):
+                self.calls.append(stop)
+                return "delete_requested" if stop else "active"
+
+        real_replace = os.replace
+        replace_calls = 0
+
+        def replace_with_contention(source, destination):
+            nonlocal replace_calls
+            replace_calls += 1
+            if replace_calls <= failures:
+                error = PermissionError("synthetic Windows lock")
+                if winerror is not None:
+                    error.winerror = winerror
+                raise error
+            real_replace(source, destination)
+
+        with tempfile.TemporaryDirectory() as directory:
+            monitor = FakeMonitor()
+            sleeps = []
+            with patch("runpod_experiments.supervision.os.replace", replace_with_contention):
+                state = run_supervisor(monitor, directory, 200, interval=1,
+                    clock=lambda: 100, monotonic=lambda: 100, sleep=sleeps.append, max_polls=2)
+            stopped = expected_reason is not None
+            self.assertEqual(monitor.calls, [False, stopped])
+            self.assertEqual(replace_calls, failures + (1 if stopped else 2))
+            retry_delays = [0.025, 0.050, 0.100, 0.200, 0.400, 0.800, 1.600]
+            if not stopped:
+                self.assertEqual(sleeps, retry_delays[:failures] + [1])
+            elif winerror is None:
+                self.assertEqual(sleeps, [1])
+            else:
+                self.assertEqual(sleeps, retry_delays + [1])
+            self.assertEqual(state.get("stop_reason"), expected_reason)
+            self.assertEqual((Path(directory) / "stop.request").exists(), stopped)
+            persisted = json.loads((Path(directory) / "supervisor.json").read_bytes())
+            self.assertEqual(persisted, state)
+            failure = state.get("state_write_failure")
+            if stopped:
+                self.assertEqual(failure["stage"], "atomic_replace")
+                self.assertEqual(failure["error_type"], "PermissionError")
+                self.assertEqual(failure.get("winerror"), winerror)
+                self.assertEqual(failure["replacement_attempts"], failures if winerror else 1)
+            else:
+                self.assertIsNone(failure)
 
     def test_supervisor_deadline_survives_wall_clock_moving_back(self):
         with tempfile.TemporaryDirectory() as directory:

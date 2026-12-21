@@ -171,6 +171,9 @@ def _source_corrected_failure_category(
         # no-result/source-correction evidence, and this store requires a
         # complete upload and confirmed cleanup lifecycle.
         (FailureCategory.RECONCILIATION_REQUIRED, "supervisor_state_unavailable"),
+        # Older engines also reported supervisor state predicate failures using
+        # this code. A corrected source and complete cleanup proof are required.
+        (FailureCategory.RECONCILIATION_REQUIRED, "supervisor_heartbeat_stale"),
     }
     return failure[0] if failure in allowed else None
 def _project_policy_from_payload(value: Any) -> ProjectPolicy:

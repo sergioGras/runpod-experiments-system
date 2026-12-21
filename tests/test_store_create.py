@@ -197,6 +197,28 @@ class StoreCreateControllerTests(unittest.TestCase):
         self.assertNotIn(self.public_key, json.dumps(preflight))
         self.assertEqual(preflight["ssh_key_fingerprint"], self.key_fingerprint)
 
+    def test_accepts_small_future_supervisor_heartbeat_skew_before_create(self):
+        path = self.supervisor_directory / "supervisor.json"
+        state = json.loads(path.read_text(encoding="utf-8"))
+        state["heartbeat_epoch"] = self.now + 2
+        path.write_text(json.dumps(state), encoding="utf-8")
+
+        receipt = self.create()
+
+        self.assertEqual(receipt.pod_id, "pod-created-001")
+
+    def test_rejects_supervisor_heartbeat_beyond_future_skew_before_create(self):
+        path = self.supervisor_directory / "supervisor.json"
+        state = json.loads(path.read_text(encoding="utf-8"))
+        state["heartbeat_epoch"] = self.now + 2.001
+        path.write_text(json.dumps(state), encoding="utf-8")
+
+        with self.assertRaises(ExecutionError) as caught:
+            self.create()
+
+        self.assertEqual(caught.exception.code, "supervisor_heartbeat_stale")
+        self.assertEqual(self.client.create_calls, [])
+
     def test_missing_registered_key_cancels_before_provider_create(self):
         self.client.keys.clear()
         with self.assertRaises(ExecutionError) as caught:
@@ -257,7 +279,7 @@ class StoreCreateControllerTests(unittest.TestCase):
         def claim_then_stale(attempt_id, **kwargs):
             original_claim(attempt_id, **kwargs)
             state = json.loads(path.read_text(encoding="utf-8"))
-            state["heartbeat_epoch"] = self.now - 60
+            state["heartbeat_epoch"] = self.now - 61
             path.write_text(json.dumps(state), encoding="utf-8")
 
         self.store.claim_create = claim_then_stale

@@ -599,6 +599,27 @@ class StoreCleanupMonitor:
         return "active"
 
 
+def _replace_supervisor_state(temporary: Path, destination: Path, sleep) -> None:
+    # Windows readers may hold the destination without delete sharing longer
+    # than a single polling interval. Keep the retry window bounded well below
+    # the 60-second heartbeat freshness limit, and retry only known sharing or
+    # access errors. Other I/O failures still fail closed immediately.
+    delays = (0.025, 0.050, 0.100, 0.200, 0.400, 0.800, 1.600, None)
+    for attempts, delay in enumerate(delays, start=1):
+        try:
+            os.replace(temporary, destination)
+            return
+        except OSError as error:
+            if (not isinstance(error, PermissionError) or delay is None or
+                    getattr(error, "winerror", None) not in (5, 32, 33)):
+                try:
+                    error._supervisor_replace_attempts = attempts
+                except Exception:
+                    pass
+                raise
+            sleep(delay)
+
+
 def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_limit=3,
                    work_deadline_epoch=None,
                    clock=time.time, monotonic=time.monotonic, sleep=time.sleep,
@@ -629,6 +650,8 @@ def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_lim
              "pid": os.getpid(), "attempt_id": monitor.attempt_id, "project_id": monitor.project_id,
              "deadline_epoch": deadline_epoch,
              "policy_sha256": policy_sha256}
+    if state["stopping"]:
+        state["stop_reason"] = "stop_file_requested"
     attempt_sha256 = getattr(monitor, "attempt_sha256", None)
     if attempt_sha256 is not None:
         state["attempt_sha256"] = attempt_sha256
@@ -737,6 +760,7 @@ def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_lim
             state.setdefault("stop_reason", "reserved_cleanup_window")
         if stop_path.exists():
             state["stopping"] = True
+            state.setdefault("stop_reason", "stop_file_requested")
         try:
             # An unresolved attempt still requires a working provider connection
             # before a caller can consider the supervisor ready.
@@ -774,6 +798,9 @@ def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_lim
             state["last_error_type"] = type(error).__name__
             if errors >= error_limit:
                 state["stopping"] = True
+                state.setdefault("stop_reason", "supervisor_error_limit")
+        if state["stopping"] and state.get("stop_reason") is None:
+            state["stop_reason"] = "supervisor_stopping_without_reason"
         if state["stopping"]:
             try:
                 if not stop_path.is_symlink():
@@ -794,13 +821,29 @@ def run_supervisor(monitor, directory, deadline_epoch, *, interval=10, error_lim
         last_wall_epoch = float(heartbeat)
         state.update({"heartbeat_epoch": last_wall_epoch, "polls": polls,
                       "consecutive_errors": errors})
+        state_write_stage = "temporary_write"
         try:
             temporary = state_path.with_suffix(".tmp")
             temporary.write_text(json.dumps(state, sort_keys=True) + "\n", encoding="utf-8")
-            os.replace(temporary, state_path)
-        except OSError:
+            state_write_stage = "atomic_replace"
+            _replace_supervisor_state(temporary, state_path, sleep)
+        except OSError as error:
             # A local telemetry error must cause cleanup, not end monitoring.
             state["stopping"] = True
+            state.setdefault("stop_reason", "supervisor_state_write_failed")
+            evidence = {
+                "stage": state_write_stage,
+                "error_type": type(error).__name__,
+            }
+            if type(error.errno) is int:
+                evidence["errno"] = error.errno
+            winerror = getattr(error, "winerror", None)
+            if type(winerror) is int:
+                evidence["winerror"] = winerror
+            attempts = getattr(error, "_supervisor_replace_attempts", None)
+            if type(attempts) is int:
+                evidence["replacement_attempts"] = attempts
+            state["state_write_failure"] = evidence
         if state["terminated"] or state.get("not_created"):
             return state
         if max_polls is not None and polls >= max_polls:

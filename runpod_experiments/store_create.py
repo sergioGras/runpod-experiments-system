@@ -8,7 +8,8 @@ import re
 import time
 
 from runpod_experiments.contracts import (
-    FailureCategory, ResourceKind, canonical_json_bytes, encode_document, sha256_bytes,
+    FailureCategory, ResourceKind, SUPERVISOR_HEARTBEAT_FUTURE_SKEW_SECONDS,
+    SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS, canonical_json_bytes, encode_document, sha256_bytes,
     strict_json_loads,
 )
 from runpod_experiments.errors import ExecutionError, ProviderOperation, normalize_provider_error
@@ -50,7 +51,7 @@ class StoreCreateController:
         monotonic=time.monotonic,
         sleep=time.sleep,
         quote_max_age_seconds: int = 60,
-        supervisor_heartbeat_max_age_seconds: int = 30,
+        supervisor_heartbeat_max_age_seconds: int = SUPERVISOR_HEARTBEAT_MAX_AGE_SECONDS,
         supervisor_readiness_timeout_seconds: int = 30,
     ):
         if not isinstance(store, ExecutionStore) or not isinstance(state_config, StateStoreConfig):
@@ -131,7 +132,8 @@ class StoreCreateController:
         if (isinstance(heartbeat, bool) or not isinstance(heartbeat, (int, float)) or
                 not math.isfinite(heartbeat) or isinstance(now, bool) or
                 not isinstance(now, (int, float)) or not math.isfinite(now) or
-                now >= attempt["deadline_epoch"] or now < heartbeat or
+                now >= attempt["deadline_epoch"] or
+                now < heartbeat - SUPERVISOR_HEARTBEAT_FUTURE_SKEW_SECONDS or
                 now - heartbeat > self.supervisor_heartbeat_max_age_seconds):
             raise ExecutionError(FailureCategory.RECONCILIATION_REQUIRED,
                                  "supervisor_heartbeat_stale")
