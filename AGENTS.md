@@ -11,8 +11,13 @@
   to the consumers. Use configuration and narrow workload interfaces; avoid
   hardcoded consumer IDs and duplicated per-project engines.
 - For every behavior change identify affected consumers, add a meaningful common
-  regression, and record required pin/contract updates. Do not permanently fix a
-  generic failure by copying or monkeypatching this package inside a consumer.
+  regression, and record required pin/contract updates. Fix shared workflow
+  defects here and publish the reviewed commit so every consumer can adopt it.
+  Do not permanently fix a generic failure by copying or monkeypatching this
+  package inside a consumer.
+- Keep [the consumer interface](docs/consumer-interface.md) current. Explain
+  how to call the affected interface and what consumers must change for an
+  upgrade. Use Git history for chronological change details.
 - Update consumer agent instructions and integration records at validated cutover
   using CONTRIBUTING.md. Existing guarded-client/source-binding requirements stay
   effective until their replacements pass equivalent acceptance.

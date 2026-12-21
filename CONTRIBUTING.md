@@ -30,8 +30,9 @@ adapter and explain why it cannot be expressed through existing capabilities.
 3. Implement the fix in an isolated branch/worktree with meaningful regression
    coverage. Keep imports/ordinary tests free of live-provider access, including
    subprocesses. Run relevant existing contracts and broader tests when warranted.
-4. Record public API/schema/capability impact, upgrade requirements and remaining
-   limits. Update examples/docs and release notes for user-visible behavior.
+4. Update the [consumer interface](docs/consumer-interface.md) for user-visible
+   behavior. State any API, schema or pin changes consumers need. Keep routine
+   change history in Git.
 5. Build/test the exact candidate artifact when packaging or process loading is
    affected. A detached supervisor must load the same reviewed package as its plan.
 6. Commit the validated correction, fetch and inspect the authorized shared

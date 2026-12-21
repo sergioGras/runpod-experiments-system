@@ -40,6 +40,18 @@ class RegistryAndLaunchTests(unittest.TestCase):
             self.assertTrue(captured["kwargs"]["close_fds"])
             self.assertNotIn("apikey", " ".join(captured["argv"]))
 
+    def test_stop_on_controller_exit_uses_a_private_input_pipe(self):
+        import runpod_experiments.supervisor_process as entry
+
+        with tempfile.TemporaryDirectory() as directory:
+            captured = {}
+            def popen(argv, **kwargs):
+                captured.update(argv=argv, kwargs=kwargs)
+                return "process"
+            entry._launch(["python", "supervisor"], directory, popen=popen,
+                          stop_on_controller_exit=True)
+            self.assertEqual(captured["kwargs"]["stdin"], subprocess.PIPE)
+
     def test_runtime_is_derived_from_remaining_cap_and_quote(self):
         self.assertEqual(runtime_from_remaining("2", "1", cleanup_seconds=120),
                          {"work_seconds": 7080, "total_seconds": 7200})

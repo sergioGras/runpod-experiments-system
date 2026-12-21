@@ -65,3 +65,7 @@ immutable package pin, verify the installed revision and run consumer
 conformance checks before launching new work. Existing attempts keep their
 original runtime and plan. Each consumer owns its approval, disclosure boundary,
 scientific checks and billing reconciliation.
+
+An approved aggregate cap does not require the account balance to equal it. A
+provider funding rejection is an operational outcome. Each consumer still
+enforces its approved aggregate cap and bounded cleanup policy.

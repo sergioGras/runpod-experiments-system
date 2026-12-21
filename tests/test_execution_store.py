@@ -922,8 +922,10 @@ def build_client(*, store, attempt_id, purpose):
                 self.inventory = []
                 self.details = {}
                 self.delete_calls = []
+                self.inventory_calls = 0
 
             def pods(self):
+                self.inventory_calls += 1
                 return [dict(item) for item in self.inventory]
 
             def pod(self, pod_id):
@@ -951,7 +953,12 @@ def build_client(*, store, attempt_id, purpose):
 
         self.assertEqual(monitor.observe(), "active")
         self.assertEqual(self.store.get_attempt(attempt.attempt_id)["pod_id"], "pod-1")
+        # A bound live attempt uses its exact, scope-checked Pod detail on
+        # routine polls; full inventory remains for create/absence reconciliation.
+        self.assertEqual(monitor.observe(), "active")
+        self.assertEqual(provider.inventory_calls, 1)
         self.assertEqual(monitor.observe(stop=True), "delete_requested")
+        self.assertEqual(provider.inventory_calls, 1)
         self.assertEqual(provider.delete_calls, ["pod-1"])
         self.assertEqual(self.store.get_attempt(attempt.attempt_id)["state"], "stopping")
 
@@ -1178,7 +1185,13 @@ def build_client(*, store, attempt_id, purpose):
             "attempt_id": attempt.attempt_id, "purpose": "collector"})
         self.assertEqual(json.loads(process.args[3]), [str(factory_root)])
 
-    def test_real_detached_store_supervisor_stops_after_controller_parent_exit(self):
+    def test_real_detached_store_supervisor_survives_launcher_parent_exit(self):
+        self._check_detached_store_supervisor_after_parent_exit(False)
+
+    def test_real_detached_store_supervisor_latches_controller_exit(self):
+        self._check_detached_store_supervisor_after_parent_exit(True)
+
+    def _check_detached_store_supervisor_after_parent_exit(self, stop_on_controller_exit):
         factory_module = self.root / "detached_fake_provider.py"
         factory_module.write_text('''
 import json
@@ -1222,6 +1235,8 @@ def build(*, store, attempt_id, purpose):
         store.reserve_attempt(plan, attempt, pod_name(1))
         control = self.root / "detached-control"
         control.mkdir()
+        if not stop_on_controller_exit:
+            (control / "stop.request").touch()
         gate = self.root / "release-provider-read"
         factory_marker = self.root / "provider-factory-used.json"
         package_parent = Path(__import__("runpod_experiments").__file__).resolve().parent.parent
@@ -1237,9 +1252,10 @@ root = Path(sys.argv[2]); state_root = Path(sys.argv[3]); control = Path(sys.arg
 project, attempt = sys.argv[5], sys.argv[6]
 os.environ["RUNPOD_TEST_RELEASE_FILE"] = sys.argv[7]
 child = launch_execution_store(StateStoreConfig(state_root, "TEST-HOST"), attempt,
-                               project, control, stop_on_controller_exit=True)
+                               project, control, stop_on_controller_exit=sys.argv[8] == "True")
 (root / "child.pid").write_text(str(child.pid), encoding="ascii")
-child.stdin.close()
+if child.stdin is not None:
+    child.stdin.close()
 '''
         env = dict(os.environ)
         # The parent and child see only the shared package through the
@@ -1248,11 +1264,12 @@ child.stdin.close()
         env["PYTHONPATH"] = str(package_parent)
         env["RUNPOD_TEST_RELEASE_FILE"] = str(gate)
         env["RUNPOD_TEST_FACTORY_MARKER"] = str(factory_marker)
+        env["RUNPOD_EXPERIMENTS_TEST_MODE"] = "1"
         process = subprocess.run(
             [sys.executable, "-c", source,
              str(package_parent), str(self.root),
              str(config.state_root), str(control), plan.project.project_id,
-             attempt.attempt_id, str(gate)],
+             attempt.attempt_id, str(gate), str(stop_on_controller_exit)],
             env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(process.returncode, 0, process.stderr)
         child_pid = int((self.root / "child.pid").read_text(encoding="ascii"))
@@ -1268,15 +1285,26 @@ child.stdin.close()
         gate.touch()
         state_path = control / "supervisor.json"
         deadline = time.monotonic() + 20
+        state = None
         while not state_path.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
-        self.assertTrue(state_path.exists(), (control / "supervisor-process.log").read_text(
+        while state_path.exists() and time.monotonic() < deadline:
+            try:
+                candidate = json.loads(state_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                time.sleep(0.02)
+                continue
+            if candidate.get("stopping") and candidate.get("not_created"):
+                state = candidate
+                break
+            time.sleep(0.02)
+        self.assertIsNotNone(state, (control / "supervisor-process.log").read_text(
             encoding="utf-8", errors="replace"))
-        state = json.loads(state_path.read_text(encoding="utf-8"))
         self.assertEqual(state["pid"], child_pid)
         self.assertTrue(state["ready"])
         self.assertTrue(state["not_created"])
-        self.assertEqual(state["stop_reason"], "controller_exited")
+        self.assertEqual(state["stop_reason"],
+                         "controller_exited" if stop_on_controller_exit else "stop_file_requested")
         self.assertEqual(state["attempt_sha256"],
                          store.get_attempt(attempt.attempt_id)["attempt_sha256"])
         self.assertEqual(store.get_attempt(attempt.attempt_id)["state"], "cancelled")
