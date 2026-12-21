@@ -70,6 +70,11 @@ class SerialEngineSupervisorHeartbeatTests(unittest.TestCase):
                 self._check(directory)
             self.assertEqual(caught.exception.code, "supervisor_heartbeat_from_future")
 
+    def test_accepts_heartbeat_during_bounded_provider_poll(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self._write_state(directory, heartbeat_epoch=self.now - 40)
+            self._check(directory)
+
     def test_rejects_heartbeat_older_than_the_bounded_maximum_age(self):
         with tempfile.TemporaryDirectory() as directory:
             self._write_state(
