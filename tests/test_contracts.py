@@ -91,6 +91,16 @@ def attempt(plan=None, **changes):
 
 
 class ProjectAndApprovalContracts(unittest.TestCase):
+    def test_owner_approval_can_have_no_scheduled_expiry(self):
+        scoped = approval(expires_epoch=None)
+        document = encode_document("approval_scope", scoped)
+        self.assertIn(b'"expires_epoch":null', document)
+        plan = execution_plan(approval=scoped)
+        validate_attempt(plan, attempt(plan))
+        for invalid in (False, 0, -1, "never"):
+            with self.subTest(invalid=invalid), self.assertRaises(ContractError):
+                approval(expires_epoch=invalid)
+
     def test_approval_scope_allows_only_unique_environment_variable_names(self):
         scoped = approval(secret_environment_names=("HF_TOKEN", "MODEL_ACCESS_TOKEN"))
         document = encode_document("approval_scope", scoped)
