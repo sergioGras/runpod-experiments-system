@@ -180,6 +180,9 @@ def _source_corrected_failure_category(
         # Older engines also reported supervisor state predicate failures using
         # this code. A corrected source and complete cleanup proof are required.
         (FailureCategory.RECONCILIATION_REQUIRED, "supervisor_heartbeat_stale"),
+        # A consumer may deliberately stop a workload after finding a controller
+        # defect. It must attest to the stop and lack of an accepted result.
+        (FailureCategory.RECONCILIATION_REQUIRED, "supervisor_stopping"),
     }
     return failure[0] if failure in allowed else None
 

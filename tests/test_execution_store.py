@@ -329,6 +329,35 @@ class ExecutionStoreTests(unittest.TestCase):
         self.assertEqual(self.store.get_attempt("attempt-4")["state"], "reserved")
         self.assertTrue(self.store.verify_event_chain())
 
+    def test_source_corrected_retry_accepts_cleaned_supervisor_stop(self):
+        plan = plan_for(self.now, max_source_corrected_retries=1)
+        for number in (1, 2):
+            attempt, _ = self.reserve(number, plan=plan)
+            self.store.cancel_uncreated(attempt.attempt_id)
+        attempt, _ = self.reserve(3, plan=plan)
+        self.claim_after_preflight(attempt.attempt_id)
+        self.store.bind_pod(attempt.attempt_id, "pod-3", pod_name(3))
+        self.store.append_stage_event(attempt.attempt_id, "upload", StageStatus.STARTED)
+        self.store.append_stage_event(attempt.attempt_id, "upload", StageStatus.SUCCEEDED)
+        self.store.append_stage_event(attempt.attempt_id, "workload", StageStatus.STARTED)
+        self.store.append_stage_event(
+            attempt.attempt_id, "workload", StageStatus.FAILED,
+            failure_category=FailureCategory.RECONCILIATION_REQUIRED, error_code="supervisor_stopping")
+        corrected = replace(plan, source_commit="e" * 40, source_sha256="f" * 64)
+        with self.assertRaises(ExecutionError) as ineligible:
+            self.store.record_source_corrected_failure(attempt.attempt_id, corrected, "9" * 64)
+        self.assertEqual(ineligible.exception.code, "source_corrected_retry_workload_not_eligible")
+
+        self.store.append_stage_event(attempt.attempt_id, "cleanup", StageStatus.STARTED)
+        self.store.request_stop(attempt.attempt_id)
+        self.store.confirm_termination(attempt.attempt_id, "pod-3", ONE)
+        self.store.append_stage_event(attempt.attempt_id, "cleanup", StageStatus.SUCCEEDED)
+        self.store.record_source_corrected_failure(attempt.attempt_id, corrected, "9" * 64)
+        retry = attempt_for(corrected, "attempt-4", 4, self.now)
+        self.store.reserve_attempt(corrected, retry, pod_name(4))
+        self.assertEqual(self.store.get_attempt("attempt-4")["state"], "reserved")
+        self.assertTrue(self.store.verify_event_chain())
+
     def test_source_corrected_retry_rejects_other_supervisor_state_errors(self):
         plan = replace(
             plan_for(self.now, max_source_corrected_retries=1),

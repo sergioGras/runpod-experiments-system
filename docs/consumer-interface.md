@@ -66,6 +66,13 @@ conformance checks before launching new work. Existing attempts keep their
 original runtime and plan. Each consumer owns its approval, disclosure boundary,
 scientific checks and billing reconciliation.
 
+An opt-in source-corrected retry can follow `supervisor_stopping` during the
+workload stage once the exact attempt has confirmed termination and successful
+cleanup. The consumer must verify the intentional stop, reject retries with an
+accepted result, and bind its evidence to a corrected source. The store still
+checks the complete upload/workload/cleanup sequence, approval and retry limits.
+No execution-store schema migration is required.
+
 An approved aggregate cap does not require the account balance to equal it. A
 provider funding rejection is an operational outcome. Each consumer still
 enforces its approved aggregate cap and bounded cleanup policy.
