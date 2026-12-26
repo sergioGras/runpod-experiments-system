@@ -27,7 +27,7 @@ class _DirectUploadCommandError(RuntimeError):
 
 
 def _upload_direct_chunks(fetcher, source, destination, expected_sha256, size,
-                          transfer_check, runner, *, deadline, chunk_bytes):
+                          transfer_check, runner, *, deadline, chunk_bytes, progress=None):
     """Resume a hash-pinned direct upload and publish without replacing a file."""
     source = Path(source)
     partial = destination + ".partial-" + expected_sha256
@@ -163,6 +163,8 @@ def _upload_direct_chunks(fetcher, source, destination, expected_sha256, size,
     if state["published"]:
         return size
     offset = state["offset"]
+    if progress is not None:
+        progress.partial = offset
     for attempt in range(3):
         if offset < size:
             try:
@@ -189,6 +191,8 @@ def _upload_direct_chunks(fetcher, source, destination, expected_sha256, size,
                             raise _DirectUploadCommandError(
                                 "SSH upload append acknowledgement was invalid")
                         offset += len(block)
+                        if progress is not None:
+                            progress.partial = offset
                     after = os.fstat(stream.fileno())
                 before_identity = (before.st_size, before.st_mtime_ns,
                                   before.st_dev, before.st_ino)
@@ -198,10 +202,14 @@ def _upload_direct_chunks(fetcher, source, destination, expected_sha256, size,
                         before_identity != after_identity):
                     raise ValueError("Export file changed while streaming")
             except _DirectUploadCommandError as error:
+                if progress is not None:
+                    progress.retries += 1
                 state = probe()
                 if state["published"]:
                     return size
                 offset = state["offset"]
+                if progress is not None:
+                    progress.partial = offset
                 if attempt == 2:
                     raise RuntimeError("SSH upload retries exhausted") from error
                 continue
@@ -213,6 +221,8 @@ def _upload_direct_chunks(fetcher, source, destination, expected_sha256, size,
                     "SSH upload publication acknowledgement was invalid")
             return size
         except _DirectUploadCommandError as error:
+            if progress is not None:
+                progress.retries += 1
             state = probe()
             if state["published"]:
                 return size
@@ -250,9 +260,11 @@ def upload_bundle(client, ledger, attempt_id, project_id, source_root, manifest,
                   max_total_bytes=None, ssh_route="direct", runner=None,
                   transfer_check=lambda: None,
                   timeout_seconds=DEFAULT_UPLOAD_TIMEOUT_SECONDS,
-                  chunk_bytes=DEFAULT_TRANSFER_CHUNK_BYTES):
+                  chunk_bytes=DEFAULT_TRANSFER_CHUNK_BYTES, progress_path=None):
     """Upload a reviewed bundle within one timeout, including endpoint readiness."""
-    validate_upload_timeout_seconds(timeout_seconds)
+    if progress_path is not None and (ssh_route != "direct" or runner is not None):
+        raise ValueError("Persistent uploads require the native direct transport")
+    validate_upload_timeout_seconds(timeout_seconds, persistent=progress_path is not None)
     validate_chunk_bytes(chunk_bytes, "upload_chunk_bytes")
     if not callable(transfer_check):
         raise ValueError("Invalid transfer monitor")
@@ -375,9 +387,32 @@ def upload_bundle(client, ledger, attempt_id, project_id, source_root, manifest,
         transfer_check()
         proxy.execute("\n".join(script), timeout=min(300, remaining_transfer_seconds()))
         return len(reviewed)
-    for name, path, size in reviewed:
-        destination = str(PurePosixPath(remote_root) / name)
-        _upload_direct_chunks(fetcher, path, destination, manifest[name], size,
-                              transfer_check, runner, deadline=transfer_deadline,
-                              chunk_bytes=chunk_bytes)
+    if progress_path is None:
+        for name, path, size in reviewed:
+            destination = str(PurePosixPath(remote_root) / name)
+            _upload_direct_chunks(fetcher, path, destination, manifest[name], size,
+                                  transfer_check, runner, deadline=transfer_deadline,
+                                  chunk_bytes=chunk_bytes)
+    else:
+        from runpod_experiments.persistent_upload import DirectSession, UploadProgress
+
+        progress = UploadProgress(total_bytes, transfer_deadline - timeout_seconds,
+                                  transfer_deadline, progress_path)
+
+        def monitor():
+            transfer_check()
+            progress.check()
+
+        session = DirectSession()
+        try:
+            for name, path, size in reviewed:
+                destination = str(PurePosixPath(remote_root) / name)
+                _upload_direct_chunks(fetcher, path, destination, manifest[name], size,
+                                      monitor, session, deadline=transfer_deadline,
+                                      chunk_bytes=chunk_bytes, progress=progress)
+                progress.verified += size
+                progress.partial = 0
+            progress.check(final=True)
+        finally:
+            session.close()
     return len(reviewed)

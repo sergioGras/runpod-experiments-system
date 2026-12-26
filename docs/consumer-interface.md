@@ -76,3 +76,9 @@ No execution-store schema migration is required.
 An approved aggregate cap does not require the account balance to equal it. A
 provider funding rejection is an operational outcome. Each consumer still
 enforces its approved aggregate cap and bounded cleanup policy.
+
+## Persistent direct upload
+
+Set AttemptWorkload.upload_progress_path to a fresh local JSONL path in the attempt directory to opt into persistent direct SSH. The receiver needs python3, sh and the same Unix utilities as direct upload. The command deadline is at most 90 seconds. Disconnects during append or publication use the existing bounded hash and offset reconciliation. Proxy and injected runners are excluded. The optional mode accepts 1 through 10800 seconds inside the existing attempt deadline. Existing callers retain the 7200-second maximum.
+
+The log records published bytes, acknowledged partial bytes, retries and rates at transfer checks approximately once a minute. After ten minutes two consecutive five-minute checks with both cumulative and recent throughput below the required rate raise TimeoutError. Check progress independently of lifecycle cleanup. Upgrade the installed pin before setting the new option.

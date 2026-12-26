@@ -76,6 +76,36 @@ class DirectUploadResumeTests(unittest.TestCase):
             runner or self._runner(), deadline=time.monotonic() + 30,
             chunk_bytes=chunk_bytes)
 
+    def test_persistent_session_reconnects_and_resumes(self):
+        import sys
+        from unittest.mock import patch
+        from runpod_experiments.persistent_upload import DirectSession, RECEIVER
+
+        spawn = subprocess.Popen
+        receiver = RECEIVER.replace('"sh",', repr(BASH) + ', "--noprofile", "--norc",')
+        # Git Bash needs its Unix utilities on PATH for the receiver commands.
+        bootstrap = f"import os; os.environ['PATH'] = {str(Path(BASH).parent)!r} + os.pathsep + os.environ['PATH']"
+        receiver = bootstrap + "\n" + receiver
+        session = DirectSession()
+        payload = bytes(range(256)) * 100
+        calls = 0
+
+        def local(argv, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                session.process.kill()
+            return session(argv, **kwargs)
+
+        try:
+            with patch("subprocess.Popen", side_effect=lambda *a, **kw:
+                       spawn([sys.executable, "-u", "-c", receiver], **kw)) as start:
+                self.assertEqual(self._upload(payload, runner=local, chunk_bytes=8192), len(payload))
+                self.assertEqual(start.call_count, 2)
+                self.assertEqual((self.remote_root_path / "destination.bin").read_bytes(), payload)
+        finally:
+            session.close()
+
     def test_fresh_transfer_publishes_exact_bytes_and_is_idempotent(self):
         payload = b"small files take the same verified path as chunked files"
         self.assertEqual(self._upload(payload), len(payload))

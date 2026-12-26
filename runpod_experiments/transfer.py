@@ -14,7 +14,11 @@ def validate_timeout_seconds(value, name="timeout_seconds"):
     return value
 
 
-def validate_upload_timeout_seconds(value, name="upload_timeout_seconds"):
+def validate_upload_timeout_seconds(value, name="upload_timeout_seconds", *, persistent=False):
+    if persistent:
+        if type(value) is not int or not 1 <= value <= 10800:
+            raise ValueError(f"{name} must be an integer from 1 to 10800")
+        return value
     if type(value) is not int or not 1 <= value <= MAX_UPLOAD_TIMEOUT_SECONDS:
         raise ValueError(f"{name} must be an integer from 1 to {MAX_UPLOAD_TIMEOUT_SECONDS}")
     return value

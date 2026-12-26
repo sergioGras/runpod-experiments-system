@@ -66,7 +66,11 @@ class AttemptWorkload:
     gpu_host_key_scan_quiet: bool = False
     reserve_cleanup_window: bool = False
 
+    upload_progress_path: Path | None = None
+
     def __post_init__(self) -> None:
+        if self.upload_progress_path is not None and self.ssh_route != "direct":
+            raise ValueError("Persistent upload requires direct SSH")
         if type(self.gpu_host_key_tofu) is not bool:
             raise ValueError("gpu_host_key_tofu must be a boolean")
         if type(self.gpu_host_key_scan_quiet) is not bool:
@@ -101,7 +105,7 @@ class AttemptWorkload:
             raise ValueError("arguments must be an immutable tuple of strings")
         if type(self.timeout_seconds) is not int or self.timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be a positive integer")
-        validate_upload_timeout_seconds(self.upload_timeout_seconds)
+        validate_upload_timeout_seconds(self.upload_timeout_seconds, persistent=self.upload_progress_path is not None)
         validate_chunk_bytes(self.upload_chunk_bytes, "upload_chunk_bytes")
         validate_timeout_seconds(self.collection_timeout_seconds,
                                  "collection_timeout_seconds")
@@ -722,7 +726,9 @@ class SerialExecutionEngine:
                 ssh_route=workload.ssh_route,
                 timeout_seconds=workload.upload_timeout_seconds,
                 chunk_bytes=workload.upload_chunk_bytes,
-                transfer_check=check_upload_health)
+                transfer_check=check_upload_health,
+                **({"progress_path": workload.upload_progress_path}
+                   if workload.upload_progress_path is not None else {}))
             check_upload_health()
             succeed()
 
