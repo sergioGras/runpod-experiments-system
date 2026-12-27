@@ -1,3 +1,4 @@
+import ast
 import base64
 import hashlib
 import json
@@ -108,7 +109,33 @@ class ProxySSHTests(unittest.TestCase):
             self.assertIsNotNone(match)
             compile(match.group(2), "<proxy-remote-optional-file>", "exec")
             self.assertIn("O_NOFOLLOW", match.group(2))
-            self.assertIn("rm -f -- /work/.runpod-optional-", call["input"].decode())
+            self.assertIn("rm -f -- /tmp/.runpod-optional-", call["input"].decode())
+
+    def test_optional_file_missing_parent_runs_remote_helper(self):
+        root = Path(self.temp.name)
+        remote_source = "/missing-parent/progress.json"
+        def runner(_argv, **kwargs):
+            request = kwargs["input"]
+            token = self.token_from(request)
+            script = self.remote_script_from_request(request)
+            match = re.search(r"python3 - <<'([^']+)'\n(.*?)\n\1", script, re.DOTALL)
+            program = match.group(2)
+            paths = re.search(r"source=(.*?); target=(.*?); limit=", program)
+            target = paths.group(2)
+            remote_target = ast.literal_eval(target)
+            local_target = root / Path(remote_target).name
+            if "/missing-parent/" in remote_target:
+                local_target = root / "missing-parent" / Path(remote_target).name
+            program = program.replace(paths.group(1), repr(str(root / "missing-parent" / "progress.json")))
+            program = program.replace(target, repr(str(local_target)))
+            result = subprocess.run([sys.executable, "-c", program], capture_output=True)
+            if result.returncode:
+                return SimpleNamespace(stdout=(token + "_STATUS:1\n").encode(), stderr=b"", returncode=0)
+            payload = base64.b64encode(local_target.read_bytes()).decode()
+            output = token + "_STATUS:0\n" + token + "_BEGIN\n" + payload + "\n" + token + "_END\n"
+            return SimpleNamespace(stdout=output.encode(), stderr=b"", returncode=0)
+        session = SSHProxySession(self.endpoint, self.key, self.known_hosts, runner=runner)
+        self.assertIsNone(session.read_optional_file(remote_source, max_bytes=64))
 
     def test_read_optional_file_rejects_invalid_marker_and_oversized_bound(self):
         def invalid_runner(_argv, **kwargs):

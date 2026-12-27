@@ -84,3 +84,5 @@ Set AttemptWorkload.upload_progress_path to a fresh local JSONL path in the atte
 The log records published bytes, acknowledged partial bytes, retries and rates at transfer checks approximately once a minute. After ten minutes two consecutive five-minute checks with both cumulative and recent throughput below the required rate raise TimeoutError. Check progress independently of lifecycle cleanup. Upgrade the installed pin before setting the new option.
 
 Proxy SSH usernames may begin with a digit because RunPod uses Pod identifiers in proxy login names. Direct SSH usernames retain the stricter Unix-style validation. Neither route permits leading hyphens, whitespace or shell metacharacters.
+
+`SSHProxySession.read_optional_file` returns `None` when the file or its parent is missing. Its bounded snapshot is created exclusively with mode 0600 under `/tmp` and removed after the request. Existing non-regular and symlink targets remain invalid.

@@ -358,7 +358,9 @@ class SSHProxySession:
                 not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or
                 timeout <= 0 or timeout > 3600):
             raise ValueError("Invalid optional proxy file read limit or timeout")
-        temporary = str(PurePosixPath(remote_path).parent /
+        # The source and its parent may both be absent. Keep the private,
+        # exclusive snapshot in the Linux temporary directory in that case.
+        temporary = str(PurePosixPath("/tmp") /
                         (".runpod-optional-" + secrets.token_hex(12)))
         python_program = (
             "import os,stat\n"
