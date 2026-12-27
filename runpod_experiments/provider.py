@@ -25,6 +25,7 @@ _POD_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _STATUS = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
 _SSH_HOST = re.compile(r"[A-Za-z0-9.:-]{1,255}\Z")
 _SSH_USERNAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}\Z")
+_SSH_PROXY_USERNAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}\Z")
 
 
 class ReadOnlyProvider(Protocol):
@@ -96,8 +97,9 @@ class SSHRouteEndpoint:
         if (not isinstance(self.host, str) or _SSH_HOST.fullmatch(self.host) is None or
                 self.host.startswith("-") or type(self.port) is not int or
                 not 1 <= self.port <= 65535 or not isinstance(self.username, str) or
-                _SSH_USERNAME.fullmatch(self.username) is None or
-                self.route not in ("direct", "proxy")):
+                (
+                    _SSH_PROXY_USERNAME if self.route == "proxy" else _SSH_USERNAME
+                ).fullmatch(self.username) is None or self.route not in ("direct", "proxy")):
             raise ContractError("SSH route endpoint is malformed")
 
 
