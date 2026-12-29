@@ -21,6 +21,12 @@ create or for absence and termination reconciliation. A heartbeat timeout
 means timely supervision was lost; classify it with stage events and exact
 cleanup state.
 
+On Windows, atomic heartbeat publication retries recognized sharing or access
+errors for up to 9.175 seconds of backoff. Persistent failures still request
+cleanup, and unrelated I/O errors fail closed immediately. No API or schema
+change is required. Consumers adopt the new exact package revision after
+offline qualification and preserve historical attempt pins.
+
 The supervisor state may include `last_error_type` and a sanitized
 `last_error_code` for the latest monitor exception. Codes contain only a
 bounded lowercase identifier; raw exception messages are not persisted. This

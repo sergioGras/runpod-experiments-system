@@ -254,8 +254,11 @@ class AttemptTests(unittest.TestCase):
     def test_supervisor_recovers_from_a_delayed_windows_heartbeat_replace_error(self):
         self._check_supervisor_replace_errors(4, None)
 
+    def test_supervisor_recovers_after_extended_windows_replace_contention(self):
+        self._check_supervisor_replace_errors(8, None)
+
     def test_supervisor_requests_cleanup_after_windows_replace_retries_exhaust(self):
-        self._check_supervisor_replace_errors(8, "supervisor_state_write_failed")
+        self._check_supervisor_replace_errors(11, "supervisor_state_write_failed")
 
     def test_supervisor_does_not_retry_unclassified_permission_errors(self):
         self._check_supervisor_replace_errors(
@@ -297,7 +300,7 @@ class AttemptTests(unittest.TestCase):
             stopped = expected_reason is not None
             self.assertEqual(monitor.calls, [False, stopped])
             self.assertEqual(replace_calls, failures + (1 if stopped else 2))
-            retry_delays = [0.025, 0.050, 0.100, 0.200, 0.400, 0.800, 1.600]
+            retry_delays = [0.025, 0.050, 0.100, 0.200, 0.400, 0.800, 1.600, 2.0, 2.0, 2.0]
             if not stopped:
                 self.assertEqual(sleeps, retry_delays[:failures] + [1])
             elif winerror is None:

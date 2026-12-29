@@ -625,7 +625,7 @@ def _replace_supervisor_state(temporary: Path, destination: Path, sleep) -> None
     # than a single polling interval. Keep the retry window bounded well below
     # the 60-second heartbeat freshness limit, and retry only known sharing or
     # access errors. Other I/O failures still fail closed immediately.
-    delays = (0.025, 0.050, 0.100, 0.200, 0.400, 0.800, 1.600, None)
+    delays = (0.025, 0.050, 0.100, 0.200, 0.400, 0.800, 1.600, 2.0, 2.0, 2.0, None)
     for attempts, delay in enumerate(delays, start=1):
         try:
             os.replace(temporary, destination)
